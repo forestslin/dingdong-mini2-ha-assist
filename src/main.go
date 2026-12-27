@@ -57,7 +57,7 @@ func (c Config) isSpeakerInject() bool {
 
 func (c Config) effectiveSpeakerThresh() float64 {
 	if c.SpeakerThresh <= 0 || c.SpeakerThresh > 95 {
-		return 76.0
+		return 65.0
 	}
 	return c.SpeakerThresh
 }
@@ -1281,8 +1281,15 @@ func runDaemon(cfg Config) {
 			} else if r.Matched {
 				lastSpkName = r.Name
 			}
-			logf("SPEAKER: %s (conf=%d%% margin=%.1f f0=%.0fHz voiced=%d %dms %s)",
-				r.Name, r.Confidence, r.Margin, r.F0Hz, r.Voiced, r.ElapsedMs, r.Reason)
+			candParts := make([]string, 0, len(r.Candidates))
+			for i, c := range r.Candidates {
+				if i >= 3 {
+					break
+				}
+				candParts = append(candParts, fmt.Sprintf("%s:%.0f%%(d=%.2f,ΔF0=%.1f)", c.Name, c.Score, c.MFCCDist, c.F0DiffSemi))
+			}
+			logf("SPEAKER: %s (conf=%d%% margin=%.1f f0=%.0fHz voiced=%d %dms %s [%s])",
+				r.Name, r.Confidence, r.Margin, r.F0Hz, r.Voiced, r.ElapsedMs, r.Reason, strings.Join(candParts, " "))
 			bridge.recordSpeaker(r.Name, r.Confidence)
 			return r, true
 		}
@@ -1708,7 +1715,14 @@ func runDaemon(cfg Config) {
 				led.Set(ledIdle)
 				bridge.recordSpeaker(tr.Name, tr.Confidence)
 				bridge.setState("待机")
-				logf("Web speaker test: %s (conf=%d%% f0=%.0fHz voiced=%d %dms %s)", tr.Name, tr.Confidence, tr.F0Hz, tr.Voiced, tr.ElapsedMs, tr.Reason)
+				candParts := make([]string, 0, len(tr.Candidates))
+				for i, c := range tr.Candidates {
+					if i >= 3 {
+						break
+					}
+					candParts = append(candParts, fmt.Sprintf("%s:%.0f%%(d=%.2f,ΔF0=%.1f)", c.Name, c.Score, c.MFCCDist, c.F0DiffSemi))
+				}
+				logf("Web speaker test: %s (conf=%d%% f0=%.0fHz voiced=%d %dms %s [%s])", tr.Name, tr.Confidence, tr.F0Hz, tr.Voiced, tr.ElapsedMs, tr.Reason, strings.Join(candParts, " "))
 				job.done <- struct {
 					res     map[string]interface{}
 					testRes SpeakerIDResult

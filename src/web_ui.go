@@ -200,7 +200,7 @@ const webAdminHTML = `<!doctype html>
     </div>
     <div class="row">
       <button onclick="saveSettings()">保存并立即生效</button>
-      <span class="hint">提示：声纹阈值越高越严格（不容易误认，但也更容易判定为未知访客）；默认 76。</span>
+      <span class="hint">提示：声纹阈值越高越严格（不容易误认，但也更容易判定为未知访客）；默认 65。</span>
     </div>
     <div class="msg" id="cfgMsg"></div>
   </div>
@@ -477,7 +477,7 @@ async function loadSettings() {
   $('cfgWake').value = s.wake_thresh ?? 24.8;
   $('cfgBarge').value = s.barge_thresh ?? 25.6;
   $('cfgMicDB').value = s.mic_db_thresh ?? -44.0;
-  $('cfgSpkThresh').value = s.speaker_thresh ?? 76;
+  $('cfgSpkThresh').value = s.speaker_thresh ?? 65;
   $('cfgSpkEn').checked = s.speaker_enabled !== false;
   $('cfgSpkInj').checked = s.speaker_inject !== false;
   settingsLoaded = true;

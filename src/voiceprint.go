@@ -24,15 +24,16 @@ const (
 	vpPath       = "/data/opt/speakers.json"
 )
 
-// Mild global variance priors (indoor 16kHz Mandarin speech) to avoid overfitting short enrollments.
+// Real indoor MT8516 4-mic Mandarin speech variance priors (measured from live recordings)
+// to prevent 1-clip enrollment overfitting across different sentences/phonemes.
 var vpMFCCPriorVar = [vpNMFCC]float64{
-	12.0, 9.0, 7.0, 6.0, 5.0, 4.5, 4.0, 3.8,
-	3.5, 3.3, 3.1, 3.0, 2.8, 2.7, 2.6, 2.5,
+	140.0, 68.0, 42.0, 60.0, 24.0, 21.0, 16.0, 15.0,
+	12.0, 11.0, 13.0, 10.0, 7.5, 6.5, 6.5, 5.5,
 }
 
 var vpDeltaPriorVar = [vpNMFCC]float64{
-	1.6, 1.3, 1.1, 1.0, 0.9, 0.8, 0.75, 0.7,
-	0.65, 0.6, 0.58, 0.55, 0.52, 0.5, 0.48, 0.46,
+	18.0, 10.0, 7.0, 8.0, 4.0, 3.5, 3.0, 2.8,
+	2.4, 2.2, 2.2, 2.0, 1.8, 1.6, 1.5, 1.4,
 }
 
 type vpGMMComp struct {
@@ -673,10 +674,10 @@ func scoreSpeaker(p *SpeakerProfile, q vpFeatures) SpeakerCandidate {
 	var sqDist float64
 	for c := 0; c < vpNMFCC; c++ {
 		d := qMean[c] - p.MFCCMean[c]
-		// Scale frame variance down slightly because utterance means are tighter than single frames
-		v := 0.35*p.MFCCVar[c] + 0.35*vpMFCCPriorVar[c]
-		if v < 0.8 {
-			v = 0.8
+		// Use full regularized variance (handles natural sentence-to-sentence phoneme shifts)
+		v := 0.5*p.MFCCVar[c] + 0.5*vpMFCCPriorVar[c]
+		if v < 2.0 {
+			v = 2.0
 		}
 		sqDist += (d * d) / v
 	}
@@ -693,14 +694,13 @@ func scoreSpeaker(p *SpeakerProfile, q vpFeatures) SpeakerCandidate {
 	var deltaSq float64
 	for c := 0; c < vpNMFCC; c++ {
 		d := (dqMean[c] / n) - p.DeltaMean[c]
-		deltaSq += (d * d) / (p.DeltaVar[c] + 0.25)
+		deltaSq += (d * d) / (p.DeltaVar[c] + vpDeltaPriorVar[c])
 	}
 	deltaDist := math.Sqrt(deltaSq / vpNMFCC)
 
-	// 4. Pitch (F0) difference in semitones (huge discriminator between male / female / child!)
+	// 4. Pitch (F0) difference in semitones (handles Mandarin tone/question rise ±4st naturally!)
 	pitchPenalty := 0.0
 	if len(q.f0Log) >= 6 && p.F0Frames >= 8 {
-		// Query median log-F0
 		vals := make([]float64, len(q.f0Log))
 		for i, v := range q.f0Log {
 			vals[i] = float64(v)
@@ -710,36 +710,36 @@ func scoreSpeaker(p *SpeakerProfile, q vpFeatures) SpeakerCandidate {
 		diffLog := math.Abs(qF0Log - p.F0MeanLog)
 		semi := diffLog * 12.0 / math.Ln2
 		cand.F0DiffSemi = math.Round(semi*10) / 10
-		// Allow ±2.2 semitones natural intonation freely, then ramp strongly
-		if semi > 2.2 {
-			pitchPenalty = (semi - 2.2) * 0.35
-			if pitchPenalty > 3.0 {
-				pitchPenalty = 3.0
+		// Allow ±4.0 semitones natural Mandarin intonation/question pitch variation freely
+		if semi > 4.0 {
+			pitchPenalty = (semi - 4.0) * 0.35
+			if pitchPenalty > 2.8 {
+				pitchPenalty = 2.8
 			}
 		}
 	}
 
 	// 5. Spectral centroid & tilt distance
-	s0 := (qSpec[0] - p.SpecMean[0]) / math.Sqrt(p.SpecVar[0]+0.15)
-	s1 := (qSpec[1] - p.SpecMean[1]) / math.Sqrt(p.SpecVar[1]+0.40)
+	s0 := (qSpec[0] - p.SpecMean[0]) / math.Sqrt(p.SpecVar[0]+0.25)
+	s1 := (qSpec[1] - p.SpecMean[1]) / math.Sqrt(p.SpecVar[1]+0.60)
 	specDist := math.Sqrt(0.5 * (s0*s0 + s1*s1))
 
-	// 6. GMM drop relative to speaker's own self-likelihood (positive = worse than enrollment)
+	// 6. GMM drop relative to speaker's own self-likelihood (gentle scale for unseen sentences)
 	llDrop := 0.0
 	if p.SelfScore != 0 {
 		diff := p.SelfScore - avgLL
 		if diff > 0 {
-			llDrop = diff / 5.5
-			if llDrop > 3.0 {
-				llDrop = 3.0
+			llDrop = diff / 18.0
+			if llDrop > 2.0 {
+				llDrop = 2.0
 			}
 		}
 	}
 
-	// Combined dissimilarity (0 = identical, ~0.2-0.38 = same speaker, ~0.48+ = different speaker)
-	dissim := 0.40*mfccDist + 0.30*llDrop + 0.22*pitchPenalty + 0.04*specDist + 0.04*deltaDist
-	// Map smoothly to 0..100 score: dissim=0.25 -> 87, 0.35 -> 76, 0.45 -> 64, 0.60 -> 45, 0.85 -> 20
-	score := 100.0 * math.Exp(-2.2*dissim*dissim)
+	// Combined dissimilarity (0 = identical, ~0.25-0.65 = same speaker different sentence, ~0.9+ = different voice/gender)
+	dissim := 0.38*mfccDist + 0.24*llDrop + 0.26*pitchPenalty + 0.08*specDist + 0.04*deltaDist
+	// Map smoothly to 0..100: dissim=0.35 -> 91, 0.55 -> 80, 0.75 -> 66, 0.90 -> 55, 1.20 -> 34
+	score := 100.0 * math.Exp(-0.74*dissim*dissim)
 	if score > 100 {
 		score = 100
 	}
@@ -755,6 +755,19 @@ func loadSpeakerDB(path string) *SpeakerDB {
 	b, err := os.ReadFile(path)
 	if err == nil {
 		_ = json.Unmarshal(b, db)
+		// Re-train from stored raw frames so updated priors/GMM settings apply automatically.
+		retrained := false
+		for i := range db.Profiles {
+			p := db.Profiles[i]
+			if len(p.RawMFCC) >= 40 && len(p.RawDelta) == len(p.RawMFCC) && len(p.RawSpec) == len(p.RawMFCC) {
+				db.Profiles[i] = trainSpeakerProfile(p.Name, p.Samples, p.RawMFCC, p.RawDelta, p.RawF0, p.RawSpec)
+				db.Profiles[i].UpdatedAt = p.UpdatedAt
+				retrained = true
+			}
+		}
+		if retrained {
+			_ = db.saveLocked()
+		}
 	}
 	return db
 }
@@ -856,11 +869,11 @@ func (db *SpeakerDB) Delete(name string) (int, error) {
 	return len(db.Profiles), nil
 }
 
-// Identify matches pcm against enrolled speakers. thresh is 0..100 (default 76).
+// Identify matches pcm against enrolled speakers. thresh is 0..100 (default 65).
 func (db *SpeakerDB) Identify(pcm []int16, thresh float64) SpeakerIDResult {
 	t0 := time.Now()
 	if thresh <= 0 || thresh > 98 {
-		thresh = 76.0
+		thresh = 65.0
 	}
 	res := SpeakerIDResult{
 		Name:       "未知访客",
