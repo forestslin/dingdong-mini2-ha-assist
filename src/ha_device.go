@@ -26,9 +26,13 @@ type speakerSnapshot struct {
 	TTSModel        string  `json:"tts_model"`
 	WakeThresh      float64 `json:"wake_thresh"`
 	WakeTemplates   int     `json:"wake_templates"`
-	SpeakerCount    int     `json:"speaker_count"`
-	LastSpeaker     string  `json:"last_speaker"`
-	LastSpeakerConf int     `json:"last_speaker_conf"`
+	SpeakerCount    int         `json:"speaker_count"`
+	LastSpeaker     string      `json:"last_speaker"`
+	LastSpeakerConf int         `json:"last_speaker_conf"`
+	AlarmCount      int         `json:"alarm_count"`
+	AlarmRinging    bool        `json:"alarm_ringing"`
+	AlarmLabel      string      `json:"alarm_label"`
+	Alarms          []AlarmView `json:"alarms"`
 	LastHeard       string  `json:"last_heard"`
 	LastReply       string  `json:"last_reply"`
 	LastWakeTime    string  `json:"last_wake_time"`
@@ -62,6 +66,11 @@ type haDashboardBridge struct {
 	onDeleteSpeaker  func(name string) (int, error)
 	onEnrollSpeaker  func(name string, appendSample bool) (map[string]interface{}, error)
 	onTestSpeaker    func() (SpeakerIDResult, error)
+	onListAlarms     func() ([]AlarmView, bool, string)
+	onAddAlarm       func(req AlarmAddRequest) (AlarmItem, error)
+	onDeleteAlarm    func(target string) (int, error)
+	onToggleAlarm    func(id string, enabled bool) (AlarmItem, error)
+	onStopAlarm      func()
 	onGetSettings    func() map[string]interface{}
 	onSaveSettings   func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj *bool) error
 }
@@ -104,6 +113,22 @@ func (b *haDashboardBridge) recordSpeaker(name string, conf int) {
 	b.mu.Lock()
 	b.snap.LastSpeaker = name
 	b.snap.LastSpeakerConf = conf
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) updateAlarms(items []AlarmView, ringing bool, label string) {
+	cnt := 0
+	for _, it := range items {
+		if it.Enabled {
+			cnt++
+		}
+	}
+	b.mu.Lock()
+	b.snap.AlarmCount = cnt
+	b.snap.AlarmRinging = ringing
+	b.snap.AlarmLabel = label
+	b.snap.Alarms = items
 	b.mu.Unlock()
 	b.notifyPush()
 }
@@ -353,6 +378,23 @@ func (b *haDashboardBridge) pushAll() {
 		"confidence":     s.LastSpeakerConf,
 		"enrolled_count": s.SpeakerCount,
 		"time":           s.LastWakeTime,
+	})
+
+	alarmState := strconv.Itoa(s.AlarmCount)
+	if s.AlarmRinging {
+		alarmState = "响铃中: " + s.AlarmLabel
+	}
+	alarmItems := s.Alarms
+	if alarmItems == nil {
+		alarmItems = []AlarmView{}
+	}
+	b.postState("sensor.dingdong_mini2_alarms", alarmState, map[string]interface{}{
+		"friendly_name": "叮咚音箱闹钟与倒计时",
+		"icon":          "mdi:alarm",
+		"active_count":  s.AlarmCount,
+		"ringing":       s.AlarmRinging,
+		"ringing_label": s.AlarmLabel,
+		"items":         alarmItems,
 	})
 }
 
@@ -610,6 +652,83 @@ func (b *haDashboardBridge) startHTTPServer() {
 		}
 		writeJSON(w, 200, res)
 	})
+	mux.HandleFunc("/alarms", func(w http.ResponseWriter, r *http.Request) {
+		if b.onListAlarms == nil {
+			writeJSON(w, 200, map[string]interface{}{"alarms": []interface{}{}, "ringing": false})
+			return
+		}
+		items, ringing, label := b.onListAlarms()
+		writeJSON(w, 200, map[string]interface{}{"alarms": items, "ringing": ringing, "ringing_label": label})
+	})
+	mux.HandleFunc("/alarms/add", func(w http.ResponseWriter, r *http.Request) {
+		if b.onAddAlarm == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		var req AlarmAddRequest
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		if q := r.URL.Query(); q.Get("label") != "" || q.Get("time") != "" || q.Get("seconds") != "" || q.Get("mode") != "" {
+			if v := q.Get("label"); v != "" {
+				req.Label = v
+			}
+			if v := q.Get("mode"); v != "" {
+				req.Mode = v
+			}
+			if v := q.Get("time"); v != "" {
+				req.Time = v
+			}
+			if v := q.Get("date"); v != "" {
+				req.Date = v
+			}
+			if v := q.Get("seconds"); v != "" {
+				req.Seconds, _ = strconv.Atoi(v)
+			}
+		}
+		it, err := b.onAddAlarm(req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "alarm": it})
+	})
+	mux.HandleFunc("/alarms/delete", func(w http.ResponseWriter, r *http.Request) {
+		if b.onDeleteAlarm == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		target := r.URL.Query().Get("id")
+		if target == "" {
+			target = r.URL.Query().Get("target")
+		}
+		n, err := b.onDeleteAlarm(target)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "removed": n})
+	})
+	mux.HandleFunc("/alarms/toggle", func(w http.ResponseWriter, r *http.Request) {
+		if b.onToggleAlarm == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		id := r.URL.Query().Get("id")
+		en := r.URL.Query().Get("enabled") != "0" && strings.ToLower(r.URL.Query().Get("enabled")) != "false"
+		it, err := b.onToggleAlarm(id, en)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "alarm": it})
+	})
+	mux.HandleFunc("/alarms/stop", func(w http.ResponseWriter, r *http.Request) {
+		if b.onStopAlarm != nil {
+			b.onStopAlarm()
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
 	mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			if b.onGetSettings == nil {
@@ -723,10 +842,17 @@ func (b *haDashboardBridge) runWSEventLoop(stop <-chan struct{}) {
 					Event struct {
 						EventType string `json:"event_type"`
 						Data      struct {
-							Action string `json:"action"`
-							Text   string `json:"text"`
-							Level  *int   `json:"level"`
-							On     *bool  `json:"on"`
+							Action  string `json:"action"`
+							Text    string `json:"text"`
+							Level   *int   `json:"level"`
+							On      *bool  `json:"on"`
+							Label   string `json:"label"`
+							Mode    string `json:"mode"`
+							Time    string `json:"time"`
+							Date    string `json:"date"`
+							Seconds int    `json:"seconds"`
+							Target  string `json:"target"`
+							ID      string `json:"id"`
 						} `json:"data"`
 					} `json:"event"`
 				}
@@ -734,6 +860,48 @@ func (b *haDashboardBridge) runWSEventLoop(stop <-chan struct{}) {
 					continue
 				}
 				d := ev.Event.Data
+				act := strings.ToLower(strings.TrimSpace(d.Action))
+				if act == "alarm_add" || act == "timer_add" {
+					mode := d.Mode
+					if act == "timer_add" && mode == "" {
+						mode = "timer"
+					}
+					logf("HA alarm_add: mode=%q time=%q date=%q sec=%d label=%q", mode, d.Time, d.Date, d.Seconds, d.Label)
+					if b.onAddAlarm != nil {
+						if _, err := b.onAddAlarm(AlarmAddRequest{Label: d.Label, Mode: mode, Time: d.Time, Date: d.Date, Seconds: d.Seconds}); err != nil {
+							logf("HA alarm_add err: %v", err)
+						}
+					}
+					continue
+				}
+				if act == "alarm_delete" || act == "timer_delete" {
+					tgt := d.Target
+					if tgt == "" {
+						tgt = d.ID
+					}
+					if tgt == "" {
+						tgt = d.Label
+					}
+					if tgt == "" {
+						tgt = d.Time
+					}
+					if tgt == "" && act == "timer_delete" {
+						tgt = "timers"
+					}
+					logf("HA alarm_delete: target=%q", tgt)
+					if b.onDeleteAlarm != nil {
+						if _, err := b.onDeleteAlarm(tgt); err != nil {
+							logf("HA alarm_delete err: %v", err)
+						}
+					}
+					continue
+				}
+				if act == "alarm_stop" {
+					if b.onStopAlarm != nil {
+						b.onStopAlarm()
+					}
+					continue
+				}
 				lv, hasLv := 0, false
 				if d.Level != nil {
 					lv, hasLv = *d.Level, true

@@ -22,11 +22,12 @@
 - **内置 Web 管理后台（`http://<SPEAKER_IP>:8090/`）**：
   - 手机/电脑打开浏览器即可查看实时状态、调音量/静音/测试播报/查看日志；
   - **支持网页直接追加/重录家人唤醒词模板**（热重载生效，无需 SSH 或重启）；
-  - **本地声纹识别（认出说话人）**：纯 Go 16 维 MFCC（去 `c0` 音量无关）+ ΔMFCC + 自相关基频 F0 + 对角 GMM 声纹模型，与 Qwen ASR **并行运行（0ms 额外延迟）**，支持在后台直接录入/追加/删除/测试认人，并将识别出的姓名注入大模型及上报 `sensor.dingdong_mini2_speaker`。
+  - **本地声纹识别（认出说话人）**：纯 Go 16 维 MFCC（去 `c0` 音量无关）+ ΔMFCC + 自相关基频 F0 + 对角 GMM 声纹模型，与 Qwen ASR **并行运行（0ms 额外延迟）**，支持在后台直接录入/追加/删除/测试认人，并将识别出的姓名注入大模型及上报 `sensor.dingdong_mini2_speaker`；
+  - **本地闹钟 / 倒计时 / 语音提醒**：支持单次、每天、工作日闹钟与倒计时（持久化到 `/data/opt/alarms.json` 断电不丢），到点循环播放柔和铃声 + 温柔女声播报，按顶部 O / 麦键、语音或网页按钮即可停铃；联动 `sensor.dingdong_mini2_alarms` 与 `manage_speaker_alarm` 大模型工具。
 - **Home Assistant 仪表盘与双向控制**：
-  - 自动上报 5 个实时实体：`sensor.dingdong_mini2_state`、`sensor.dingdong_mini2_volume`、`sensor.dingdong_mini2_last_heard`、`sensor.dingdong_mini2_last_reply`、`sensor.dingdong_mini2_speaker`；
-  - 支持免改 `configuration.yaml` 的 HA 事件控制 `dingdong_mini2_cmd`（`speak` / `volume` / `mute` / `wake` / `stop` / `chime`）；
-  - 内置局域网 HTTP API & 管理后台（`:8090`），含 `/`、`/status`、`/log`、`/templates`、`/enroll`、`/speakers`、`/speakers/enroll`、`/speakers/test`、`/settings`、`/speak`、`/volume`、`/mute`、`/wake`、`/stop`、`/chime`。
+  - 自动上报 6 个实时实体：`sensor.dingdong_mini2_state`、`sensor.dingdong_mini2_volume`、`sensor.dingdong_mini2_last_heard`、`sensor.dingdong_mini2_last_reply`、`sensor.dingdong_mini2_speaker`、`sensor.dingdong_mini2_alarms`；
+  - 支持免改 `configuration.yaml` 的 HA 事件控制 `dingdong_mini2_cmd`（`speak` / `volume` / `mute` / `wake` / `stop` / `chime` / `alarm_add` / `timer_add` / `alarm_delete` / `alarm_stop`）；
+  - 内置局域网 HTTP API & 管理后台（`:8090`），含 `/`、`/status`、`/log`、`/alarms`、`/alarms/add`、`/alarms/delete`、`/alarms/toggle`、`/alarms/stop`、`/templates`、`/enroll`、`/speakers`、`/speakers/enroll`、`/speakers/test`、`/settings`、`/speak`、`/volume`、`/mute`、`/wake`、`/stop`、`/chime`。
 
 ---
 
@@ -52,7 +53,9 @@ dingdong-mini2-ha-assist/
 │   ├── main.go                  # 主循环、唤醒/打断、连续对话、并行句子 TTS
 │   ├── ha.go                    # HA WebSocket/REST、Qwen 3.1 ASR/TTS、Piper 兜底
 │   ├── ha_device.go             # HA 仪表盘实体上报、事件监听、HTTP :8090 管理后台 API
-│   ├── web_ui.go                # 内置响应式中文 Web 管理后台（声纹/唤醒词/设置/日志）
+│   ├── web_ui.go                # 内置响应式中文 Web 管理后台（闹钟/声纹/唤醒词/设置/日志）
+│   ├── alarms.go                # 本地闹钟、重复闹钟、倒计时与语音提醒引擎
+│   ├── alarms_test.go           # 闹钟引擎单元测试
 │   ├── voiceprint.go            # 纯 Go 本地声纹识别（MFCC+Δ+F0+对角GMM）
 │   ├── voiceprint_test.go       # 声纹识别单元测试
 │   ├── wake.go                  # MFCC 特征提取、CMN、DTW 模板匹配

@@ -115,6 +115,25 @@ const webAdminHTML = `<!doctype html>
   </div>
 
   <div class="card">
+    <h2>闹钟 / 倒计时 / 提醒 <button class="danger sm" id="btnStopRing" style="display:none" onclick="stopAlarm()">停止响铃</button></h2>
+    <div id="alarmList"><span class="hint">加载中…</span></div>
+    <div class="row" style="margin-top:12px">
+      <select id="almMode" onchange="onAlarmModeChange()">
+        <option value="once">单次闹钟</option>
+        <option value="daily">每天重复</option>
+        <option value="weekdays">工作日</option>
+        <option value="timer">倒计时</option>
+      </select>
+      <input type="text" id="almTime" value="07:30" placeholder="HH:MM" style="max-width:96px;flex:0">
+      <input type="number" id="almMin" value="5" min="1" max="1440" placeholder="分钟" style="max-width:86px;display:none">
+      <input type="text" id="almLabel" placeholder="提醒内容，如：起床 / 关火 / 吃药">
+      <button onclick="addAlarm()">添加</button>
+    </div>
+    <div class="hint">支持直接喊音箱定闹钟或倒计时（如“10分钟后提醒我关火”、“明早7点半叫我起床”）；响铃时按顶部 <b>O / 麦键</b> 或点击「停止响铃」即可停音。</div>
+    <div class="msg" id="almMsg"></div>
+  </div>
+
+  <div class="card">
     <h2>声纹识别（说话后自动认出我是谁）</h2>
     <div class="tmpl-list" id="spkList"><span class="hint">加载中…</span></div>
     <div class="row" style="margin-top:12px">
@@ -290,6 +309,83 @@ async function startEnroll(append) {
   }
 }
 
+function onAlarmModeChange() {
+  const isT = $('almMode').value === 'timer';
+  $('almTime').style.display = isT ? 'none' : '';
+  $('almMin').style.display = isT ? '' : 'none';
+}
+
+function fmtRem(sec) {
+  if (sec <= 0) return '即将响铃';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h > 0) return h + '小时' + m + '分';
+  if (m > 0) return m + '分' + (s > 0 ? s + '秒' : '');
+  return s + '秒';
+}
+
+async function loadAlarms() {
+  const res = await api('/alarms');
+  if (!res.ok) return;
+  const list = res.data.alarms || [];
+  const ringing = !!res.data.ringing;
+  $('btnStopRing').style.display = ringing ? '' : 'none';
+  const box = $('alarmList');
+  if (!list.length) {
+    box.innerHTML = '<span class="hint">暂无闹钟或倒计时。</span>';
+    return;
+  }
+  box.innerHTML = '';
+  const modeLabel = { once: '单次', daily: '每天', weekdays: '工作日', timer: '倒计时' };
+  list.forEach(a => {
+    const row = document.createElement('div');
+    row.className = 'tmpl';
+    row.style.margin = '4px 6px 4px 0';
+    const b = document.createElement('b');
+    b.textContent = a.time_str + ' ';
+    row.appendChild(b);
+    row.appendChild(document.createTextNode('[' + (modeLabel[a.mode] || a.mode) + '] ' + a.label + (a.enabled && a.remaining_sec > 0 ? '（' + fmtRem(a.remaining_sec) + '后）' : (a.enabled ? '' : '（已停用）')) + ' '));
+    if (a.mode !== 'timer') {
+      const tg = document.createElement('button');
+      tg.className = (a.enabled ? 'warn' : 'sec') + ' sm';
+      tg.textContent = a.enabled ? '停用' : '启用';
+      tg.onclick = async () => { await api('/alarms/toggle?id=' + encodeURIComponent(a.id) + '&enabled=' + (a.enabled ? '0' : '1'), { method: 'POST' }); loadAlarms(); };
+      row.appendChild(tg);
+    }
+    const del = document.createElement('button');
+    del.className = 'danger sm';
+    del.textContent = '删除';
+    del.onclick = async () => { await api('/alarms/delete?id=' + encodeURIComponent(a.id), { method: 'POST' }); loadAlarms(); };
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+async function addAlarm() {
+  const mode = $('almMode').value;
+  const label = $('almLabel').value.trim();
+  const payload = { mode, label };
+  if (mode === 'timer') {
+    const mins = parseFloat($('almMin').value);
+    if (!mins || mins <= 0) { showMsg($('almMsg'), '请输入有效分钟数！', 'err'); return; }
+    payload.seconds = Math.round(mins * 60);
+  } else {
+    payload.time = $('almTime').value.trim();
+  }
+  const res = await api('/alarms/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (res.ok && !res.data.error) {
+    showMsg($('almMsg'), '已添加：' + (res.data.alarm.label || '') + '！', 'ok');
+    $('almLabel').value = '';
+    loadAlarms();
+  } else {
+    showMsg($('almMsg'), '添加失败：' + (res.data.error || res.data), 'err');
+  }
+}
+
+async function stopAlarm() {
+  await api('/alarms/stop', { method: 'POST' });
+  loadAlarms();
+}
+
 async function loadSpeakers() {
   const res = await api('/speakers');
   if (!res.ok) return;
@@ -437,11 +533,11 @@ async function loadLog() {
 }
 
 async function refreshAll() {
-  await Promise.all([loadStatus(), loadSpeakers(), loadTemplates(), loadLog(), settingsLoaded ? Promise.resolve() : loadSettings()]);
+  await Promise.all([loadStatus(), loadAlarms(), loadSpeakers(), loadTemplates(), loadLog(), settingsLoaded ? Promise.resolve() : loadSettings()]);
 }
 
 refreshAll();
-setInterval(() => { loadStatus(); if ($('autoLog').checked) loadLog(); }, 3000);
+setInterval(() => { loadStatus(); loadAlarms(); if ($('autoLog').checked) loadLog(); }, 3000);
 </script>
 </body>
 </html>`

@@ -583,6 +583,34 @@ func runDaemon(cfg Config) {
 	loadTmpls()
 	speakerDB := loadSpeakerDB(vpPath)
 	logf("Loaded %d speaker voiceprint(s) from %s (enabled=%v thresh=%.1f)", speakerDB.Count(), vpPath, cfg.isSpeakerEnabled(), cfg.effectiveSpeakerThresh())
+	alarmMgr := loadAlarmManager(alarmsPath)
+	logf("Loaded %d alarm(s)/timer(s) from %s (active=%d)", len(alarmMgr.Items), alarmsPath, alarmMgr.ActiveCount())
+
+	var (
+		ringMu     sync.Mutex
+		ringCancel context.CancelFunc
+		ringActive bool
+		ringLabel  string
+		bridge     *haDashboardBridge
+	)
+	stopAlarmRing := func() {
+		ringMu.Lock()
+		was := ringActive
+		if ringCancel != nil {
+			ringCancel()
+			ringCancel = nil
+		}
+		ringActive = false
+		ringLabel = ""
+		ringMu.Unlock()
+		if was {
+			logf("Alarm ringing stopped")
+			led.Set(ledIdle)
+			if bridge != nil {
+				bridge.setState("待机")
+			}
+		}
+	}
 
 	type enrollJob struct {
 		count      int
@@ -620,8 +648,16 @@ func runDaemon(cfg Config) {
 		atomic.StoreInt32(&muted, 1)
 	}
 	wakeReqCh := make(chan string, 1)
-	bridge := newHADashboardBridge(&cfg, len(tmpls))
+	bridge = newHADashboardBridge(&cfg, len(tmpls))
 	bridge.setSpeakerCount(speakerDB.Count())
+	syncAlarmsToBridge := func() {
+		ringMu.Lock()
+		ra, rl := ringActive, ringLabel
+		ringMu.Unlock()
+		bridge.updateAlarms(alarmMgr.ListViews(time.Now()), ra, rl)
+	}
+	alarmMgr.onDirty = syncAlarmsToBridge
+	syncAlarmsToBridge()
 	if cfg.Muted {
 		bridge.setMuted(true)
 	}
@@ -654,6 +690,7 @@ func runDaemon(cfg Config) {
 	}
 
 	stopTurn := func() {
+		stopAlarmRing()
 		turnMu.Lock()
 		if turnCancel != nil {
 			turnCancel()
@@ -662,9 +699,12 @@ func runDaemon(cfg Config) {
 		turnMu.Unlock()
 		led.Set(ledStop)
 		bridge.setState("待机")
+		syncAlarmsToBridge()
 	}
 
 	triggerWake := func(reason string) {
+		stopAlarmRing()
+		syncAlarmsToBridge()
 		if atomic.LoadInt32(&inTurn) == 1 {
 			logf("Barge-in (%s): cancelling current turn", reason)
 			turnMu.Lock()
@@ -856,7 +896,109 @@ func runDaemon(cfg Config) {
 			cfg.QwenTTSVoice, cfg.WakeThresh, cfg.BargeThresh, cfg.MicDBThresh, cfg.isSpeakerEnabled(), cfg.isSpeakerInject(), cfg.effectiveSpeakerThresh())
 		return nil
 	}
+	bridge.onListAlarms = func() ([]AlarmView, bool, string) {
+		ringMu.Lock()
+		ra, rl := ringActive, ringLabel
+		ringMu.Unlock()
+		return alarmMgr.ListViews(time.Now()), ra, rl
+	}
+	bridge.onAddAlarm = func(req AlarmAddRequest) (AlarmItem, error) {
+		it, err := alarmMgr.Add(req, time.Now())
+		if err == nil {
+			logf("Alarm added: id=%s mode=%s label=%q %02d:%02d fireAt=%d", it.ID, it.Mode, it.Label, it.Hour, it.Minute, it.FireAt)
+			go player.playChime([]float64{784, 1047}, 65)
+		}
+		return it, err
+	}
+	bridge.onDeleteAlarm = func(target string) (int, error) {
+		n, err := alarmMgr.Delete(target)
+		if err == nil {
+			logf("Alarm deleted: target=%q removed=%d", target, n)
+			go player.playChime([]float64{523}, 65)
+		}
+		return n, err
+	}
+	bridge.onToggleAlarm = func(id string, enabled bool) (AlarmItem, error) {
+		return alarmMgr.Toggle(id, enabled)
+	}
+	bridge.onStopAlarm = func() {
+		stopAlarmRing()
+		syncAlarmsToBridge()
+	}
 	bridge.start(stopBridge)
+
+	// Background alarm & timer ticker (rings chime + gentle voice reminder up to 90s until stopped)
+	go func() {
+		tk := time.NewTicker(1 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopBridge:
+				return
+			case now := <-tk.C:
+				due := alarmMgr.CheckDue(now)
+				if len(due) == 0 {
+					continue
+				}
+				labels := make([]string, len(due))
+				for i, d := range due {
+					labels[i] = d.Label
+				}
+				msg := strings.Join(labels, "，")
+				logf("ALARM RINGING: %q", msg)
+				stopAlarmRing()
+				rctx, rcancel := context.WithCancel(context.Background())
+				ringMu.Lock()
+				ringCancel = rcancel
+				ringActive = true
+				ringLabel = msg
+				ringMu.Unlock()
+				syncAlarmsToBridge()
+				go func(text string, ctx context.Context) {
+					defer func() {
+						ringMu.Lock()
+						ringActive = false
+						ringLabel = ""
+						ringCancel = nil
+						ringMu.Unlock()
+						led.Set(ledIdle)
+						bridge.setState("待机")
+						syncAlarmsToBridge()
+					}()
+					spoken := "时间到啦！提醒您：" + text
+					deadline := time.Now().Add(90 * time.Second)
+					for time.Now().Before(deadline) {
+						select {
+						case <-ctx.Done():
+							return
+						default:
+						}
+						if atomic.LoadInt32(&inTurn) == 1 {
+							time.Sleep(500 * time.Millisecond)
+							continue
+						}
+						led.Set(ledWake)
+						bridge.setState("响铃中: " + text)
+						player.playChime([]float64{659, 784, 988, 784, 659}, 140)
+						select {
+						case <-ctx.Done():
+							return
+						default:
+						}
+						_ = speakDirect(ctx, spoken)
+						for k := 0; k < 25; k++ {
+							select {
+							case <-ctx.Done():
+								return
+							default:
+								time.Sleep(200 * time.Millisecond)
+							}
+						}
+					}
+				}(msg, rctx)
+			}
+		}
+	}()
 
 	startKeyListener(
 		func() { triggerWake("button") },
