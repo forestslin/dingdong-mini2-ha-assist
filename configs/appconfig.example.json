@@ -1,0 +1,6 @@
+{
+  "prompt_is_updating": true,
+  "wakeupwords_is_updating": true,
+  "Volume": 6,
+  "WifiConfig": "{\"wificonfig\":[{\"ssid\":\"YOUR_2_4G_WIFI_SSID\",\"bssid\":\"\",\"password\":\"YOUR_WIFI_PASSWORD\",\"priority\":100}]}"
+}

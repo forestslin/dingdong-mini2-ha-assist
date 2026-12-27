@@ -1,0 +1,16 @@
+{
+  "ha_url": "http://YOUR_HA_IP:8123",
+  "ha_token": "YOUR_HA_LONG_LIVED_ACCESS_TOKEN",
+  "ha_agent_id": "conversation.extended_openai_conversation",
+  "pipeline_id": "YOUR_ASSIST_PIPELINE_ID",
+  "wake_template": "/data/opt/wake.tmpl",
+  "wake_thresh": 24.8,
+  "barge_thresh": 25.6,
+  "mic_db_thresh": -44.0,
+  "volume": 65,
+  "qwen_tts_key": "YOUR_BAILIAN_API_KEY",
+  "qwen_tts_base_url": "https://ws-YOUR_WORKSPACE_ID.cn-beijing.maas.aliyuncs.com",
+  "qwen_asr_model": "qwen-audio-3.1-asr-flash",
+  "qwen_tts_model": "qwen-audio-3.1-tts-flash",
+  "qwen_tts_voice": "longxiaoxia_v3.1"
+}

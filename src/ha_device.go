@@ -1,0 +1,592 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type speakerSnapshot struct {
+	State         string `json:"state"`
+	IP            string `json:"ip"`
+	SSID          string `json:"ssid"`
+	Volume        int    `json:"volume"`
+	Muted         bool   `json:"muted"`
+	TTSVoice      string `json:"tts_voice"`
+	TTSModel      string `json:"tts_model"`
+	WakeThresh    float64 `json:"wake_thresh"`
+	WakeTemplates int    `json:"wake_templates"`
+	LastHeard     string `json:"last_heard"`
+	LastReply     string `json:"last_reply"`
+	LastWakeTime  string `json:"last_wake_time"`
+	LastTurnMs    int64  `json:"last_turn_ms"`
+	MemFreeMB     int    `json:"mem_free_mb"`
+	UptimeMin     int    `json:"uptime_min"`
+	ControlURL    string `json:"control_url"`
+	DeviceModel   string `json:"device_model"`
+}
+
+type haDashboardBridge struct {
+	cfg      *Config
+	cfgMu    sync.Mutex
+	mu       sync.RWMutex
+	snap     speakerSnapshot
+	pushCh   chan struct{}
+	startAt  time.Time
+	client   *http.Client
+
+	onSpeak     func(text string) error
+	onSetVolume func(level int)
+	onSetMute   func(muted bool)
+	onWake      func(reason string)
+	onStop      func()
+	onChime     func()
+}
+
+func newHADashboardBridge(cfg *Config, wakeTmplCount int) *haDashboardBridge {
+	b := &haDashboardBridge{
+		cfg:     cfg,
+		pushCh:  make(chan struct{}, 4),
+		startAt: time.Now(),
+		client:  &http.Client{Timeout: 5 * time.Second},
+		snap: speakerSnapshot{
+			State:         "待机",
+			Volume:        cfg.Volume,
+			TTSVoice:      cfg.QwenTTSVoice,
+			TTSModel:      cfg.QwenTTSModel,
+			WakeThresh:    cfg.WakeThresh,
+			WakeTemplates: wakeTmplCount,
+			DeviceModel:   "DingDong mini2 (LS-TOP2)",
+		},
+	}
+	b.refreshSystemStats()
+	return b
+}
+
+func (b *haDashboardBridge) setWakeTemplates(n int) {
+	b.mu.Lock()
+	b.snap.WakeTemplates = n
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) setState(state string) {
+	b.mu.Lock()
+	if b.snap.Muted && state == "待机" {
+		state = "已静音"
+	}
+	b.snap.State = state
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) setMuted(muted bool) {
+	b.mu.Lock()
+	b.snap.Muted = muted
+	if muted && b.snap.State == "待机" {
+		b.snap.State = "已静音"
+	} else if !muted && b.snap.State == "已静音" {
+		b.snap.State = "待机"
+	}
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) setVolume(vol int) {
+	b.mu.Lock()
+	b.snap.Volume = vol
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) recordWake() {
+	b.mu.Lock()
+	b.snap.LastWakeTime = time.Now().Format("2006-01-02 15:04:05")
+	b.mu.Unlock()
+}
+
+func (b *haDashboardBridge) recordTurn(heard, reply string, turnMs int64) {
+	b.mu.Lock()
+	if heard != "" {
+		b.snap.LastHeard = heard
+	}
+	if reply != "" {
+		b.snap.LastReply = reply
+	}
+	if turnMs > 0 {
+		b.snap.LastTurnMs = turnMs
+	}
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) snapshot() speakerSnapshot {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.snap
+}
+
+func (b *haDashboardBridge) notifyPush() {
+	select {
+	case b.pushCh <- struct{}{}:
+	default:
+	}
+}
+
+func localWLANIP() string {
+	iface, err := net.InterfaceByName("wlan0")
+	if err != nil {
+		return ""
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+			return ipn.IP.String()
+		}
+	}
+	return ""
+}
+
+func readWLANSSID() string {
+	out, err := exec.Command("wpa_cli", "-p", "/tmp/wpa_supplicant", "-i", "wlan0", "status").Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "ssid=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "ssid="))
+		}
+	}
+	return ""
+}
+
+func readMemFreeMB() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemAvailable:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				kb, _ := strconv.Atoi(fields[1])
+				return kb / 1024
+			}
+		}
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemFree:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				kb, _ := strconv.Atoi(fields[1])
+				return kb / 1024
+			}
+		}
+	}
+	return 0
+}
+
+func (b *haDashboardBridge) refreshSystemStats() {
+	ip := localWLANIP()
+	ssid := readWLANSSID()
+	memMB := readMemFreeMB()
+	upMin := int(time.Since(b.startAt).Minutes())
+	ctrl := ""
+	if ip != "" {
+		ctrl = fmt.Sprintf("http://%s:8090", ip)
+	}
+	b.mu.Lock()
+	b.snap.IP = ip
+	if ssid != "" {
+		b.snap.SSID = ssid
+	}
+	b.snap.MemFreeMB = memMB
+	b.snap.UptimeMin = upMin
+	b.snap.ControlURL = ctrl
+	b.mu.Unlock()
+}
+
+func truncRunes(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return string(r[:max]) + "…"
+}
+
+func (b *haDashboardBridge) postState(entityID, state string, attrs map[string]interface{}) {
+	b.cfgMu.Lock()
+	baseURL := strings.TrimRight(b.cfg.HAURL, "/")
+	token := b.cfg.HAToken
+	b.cfgMu.Unlock()
+	if baseURL == "" || token == "" {
+		return
+	}
+	body, _ := json.Marshal(map[string]interface{}{
+		"state":      state,
+		"attributes": attrs,
+	})
+	req, err := http.NewRequest("POST", baseURL+"/api/states/"+entityID, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return
+	}
+	_ = resp.Body.Close()
+}
+
+func (b *haDashboardBridge) pushAll() {
+	b.refreshSystemStats()
+	s := b.snapshot()
+
+	stateAttrs := map[string]interface{}{
+		"friendly_name":  "叮咚音箱状态",
+		"icon":           "mdi:speaker-wireless",
+		"ip":             s.IP,
+		"ssid":           s.SSID,
+		"volume":         s.Volume,
+		"muted":          s.Muted,
+		"tts_voice":      s.TTSVoice,
+		"tts_model":      s.TTSModel,
+		"wake_thresh":    s.WakeThresh,
+		"wake_templates": s.WakeTemplates,
+		"last_heard":     s.LastHeard,
+		"last_reply":     s.LastReply,
+		"last_wake_time": s.LastWakeTime,
+		"last_turn_ms":   s.LastTurnMs,
+		"mem_free_mb":    s.MemFreeMB,
+		"uptime_min":     s.UptimeMin,
+		"control_url":    s.ControlURL,
+		"device_model":   s.DeviceModel,
+	}
+	if s.Muted {
+		stateAttrs["icon"] = "mdi:microphone-off"
+	} else if s.State == "聆听中" || s.State == "唤醒" {
+		stateAttrs["icon"] = "mdi:microphone"
+	} else if s.State == "思考中" {
+		stateAttrs["icon"] = "mdi:brain"
+	} else if s.State == "播报中" {
+		stateAttrs["icon"] = "mdi:account-voice"
+	}
+	b.postState("sensor.dingdong_mini2_state", s.State, stateAttrs)
+
+	heardState := truncRunes(s.LastHeard, 240)
+	if heardState == "" {
+		heardState = "暂无"
+	}
+	b.postState("sensor.dingdong_mini2_last_heard", heardState, map[string]interface{}{
+		"friendly_name": "叮咚音箱最后识别",
+		"icon":          "mdi:microphone-message",
+		"full_text":     s.LastHeard,
+		"time":          s.LastWakeTime,
+	})
+
+	replyState := truncRunes(s.LastReply, 240)
+	if replyState == "" {
+		replyState = "暂无"
+	}
+	b.postState("sensor.dingdong_mini2_last_reply", replyState, map[string]interface{}{
+		"friendly_name": "叮咚音箱最后回复",
+		"icon":          "mdi:message-reply-text",
+		"full_text":     s.LastReply,
+		"turn_ms":       s.LastTurnMs,
+	})
+
+	b.postState("sensor.dingdong_mini2_volume", strconv.Itoa(s.Volume), map[string]interface{}{
+		"friendly_name":       "叮咚音箱音量",
+		"unit_of_measurement": "%",
+		"icon":                "mdi:volume-high",
+	})
+}
+
+func (b *haDashboardBridge) handleCommand(action, text string, level int, hasLevel bool, muted bool, hasMuted bool) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "speak":
+		if strings.TrimSpace(text) == "" {
+			return "", fmt.Errorf("missing text")
+		}
+		if b.onSpeak != nil {
+			go func(t string) {
+				if err := b.onSpeak(t); err != nil {
+					logf("remote speak err: %v", err)
+				}
+			}(text)
+		}
+		return "speaking", nil
+	case "volume":
+		if !hasLevel {
+			return "", fmt.Errorf("missing level")
+		}
+		if b.onSetVolume != nil {
+			b.onSetVolume(level)
+		}
+		return fmt.Sprintf("volume=%d", level), nil
+	case "mute":
+		nxt := muted
+		if !hasMuted {
+			nxt = !b.snapshot().Muted
+		}
+		if b.onSetMute != nil {
+			b.onSetMute(nxt)
+		}
+		return fmt.Sprintf("muted=%v", nxt), nil
+	case "wake":
+		if b.onWake != nil {
+			b.onWake("ha-cmd")
+		}
+		return "waking", nil
+	case "stop":
+		if b.onStop != nil {
+			b.onStop()
+		}
+		return "stopped", nil
+	case "chime":
+		if b.onChime != nil {
+			go b.onChime()
+		}
+		return "chimed", nil
+	default:
+		return "", fmt.Errorf("unknown action: %s", action)
+	}
+}
+
+func (b *haDashboardBridge) startHTTPServer() {
+	mux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, code int, v interface{}) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		b.refreshSystemStats()
+		writeJSON(w, 200, b.snapshot())
+	})
+	mux.HandleFunc("/speak", func(w http.ResponseWriter, r *http.Request) {
+		txt := r.URL.Query().Get("text")
+		if txt == "" && r.Body != nil {
+			var body struct {
+				Text string `json:"text"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			txt = body.Text
+		}
+		msg, err := b.handleCommand("speak", txt, 0, false, false, false)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/volume", func(w http.ResponseWriter, r *http.Request) {
+		lvStr := r.URL.Query().Get("level")
+		lv := 0
+		has := false
+		if lvStr != "" {
+			if n, err := strconv.Atoi(lvStr); err == nil {
+				lv, has = n, true
+			}
+		} else if r.Body != nil {
+			var body struct {
+				Level *int `json:"level"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Level != nil {
+				lv, has = *body.Level, true
+			}
+		}
+		msg, err := b.handleCommand("volume", "", lv, has, false, false)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/mute", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("on")
+		m, has := false, false
+		if q != "" {
+			q = strings.ToLower(q)
+			m = (q == "1" || q == "true" || q == "on" || q == "yes")
+			has = true
+		}
+		msg, err := b.handleCommand("mute", "", 0, false, m, has)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/wake", func(w http.ResponseWriter, r *http.Request) {
+		msg, _ := b.handleCommand("wake", "", 0, false, false, false)
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
+		msg, _ := b.handleCommand("stop", "", 0, false, false, false)
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/chime", func(w http.ResponseWriter, r *http.Request) {
+		msg, _ := b.handleCommand("chime", "", 0, false, false, false)
+		writeJSON(w, 200, map[string]string{"ok": msg})
+	})
+	mux.HandleFunc("/log", func(w http.ResponseWriter, r *http.Request) {
+		data, err := os.ReadFile(logFilePath)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		lines := strings.Split(string(data), "\n")
+		if len(lines) > 80 {
+			lines = lines[len(lines)-80:]
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(strings.Join(lines, "\n")))
+	})
+
+	go func() {
+		srv := &http.Server{
+			Addr:              ":8090",
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		logf("Control HTTP API listening on :8090")
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logf("Control HTTP API err: %v", err)
+		}
+	}()
+}
+
+func (b *haDashboardBridge) runWSEventLoop(stop <-chan struct{}) {
+	var msgID int64
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		b.cfgMu.Lock()
+		haURL := strings.TrimRight(b.cfg.HAURL, "/")
+		token := b.cfg.HAToken
+		b.cfgMu.Unlock()
+		if haURL == "" || token == "" {
+			time.Sleep(10 * time.Second)
+			continue
+		}
+		wsURL := strings.Replace(haURL, "http://", "ws://", 1)
+		wsURL = strings.Replace(wsURL, "https://", "wss://", 1) + "/api/websocket"
+		ws, err := dialWS(wsURL, 5*time.Second)
+		if err != nil {
+			time.Sleep(10 * time.Second)
+			continue
+		}
+		func() {
+			defer ws.close()
+			if _, err := ws.readText(time.Now().Add(5 * time.Second)); err != nil {
+				return
+			}
+			if err := ws.sendJSON(map[string]string{"type": "auth", "access_token": token}); err != nil {
+				return
+			}
+			raw, err := ws.readText(time.Now().Add(5 * time.Second))
+			if err != nil || !strings.Contains(string(raw), `"auth_ok"`) {
+				return
+			}
+			id := atomic.AddInt64(&msgID, 1)
+			if err := ws.sendJSON(map[string]interface{}{
+				"id":         id,
+				"type":       "subscribe_events",
+				"event_type": "dingdong_mini2_cmd",
+			}); err != nil {
+				return
+			}
+			logf("Subscribed to HA event: dingdong_mini2_cmd")
+			b.notifyPush()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				msg, err := ws.readText(time.Now().Add(90 * time.Second))
+				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						pid := atomic.AddInt64(&msgID, 1)
+						if err := ws.sendJSON(map[string]interface{}{"id": pid, "type": "ping"}); err != nil {
+							return
+						}
+						continue
+					}
+					return
+				}
+				var ev struct {
+					Type  string `json:"type"`
+					Event struct {
+						EventType string `json:"event_type"`
+						Data      struct {
+							Action string `json:"action"`
+							Text   string `json:"text"`
+							Level  *int   `json:"level"`
+							On     *bool  `json:"on"`
+						} `json:"data"`
+					} `json:"event"`
+				}
+				if json.Unmarshal(msg, &ev) != nil || ev.Type != "event" || ev.Event.EventType != "dingdong_mini2_cmd" {
+					continue
+				}
+				d := ev.Event.Data
+				lv, hasLv := 0, false
+				if d.Level != nil {
+					lv, hasLv = *d.Level, true
+				}
+				on, hasOn := false, false
+				if d.On != nil {
+					on, hasOn = *d.On, true
+				}
+				logf("HA cmd event: action=%q text=%q hasLv=%v lv=%d hasOn=%v on=%v", d.Action, truncRunes(d.Text, 40), hasLv, lv, hasOn, on)
+				_, _ = b.handleCommand(d.Action, d.Text, lv, hasLv, on, hasOn)
+			}
+		}()
+		time.Sleep(8 * time.Second)
+	}
+}
+
+func (b *haDashboardBridge) start(stop <-chan struct{}) {
+	b.startHTTPServer()
+	go func() {
+		// Initial push soon after startup
+		b.pushAll()
+		tick := time.NewTicker(60 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-b.pushCh:
+				b.pushAll()
+			case <-tick.C:
+				b.pushAll()
+			}
+		}
+	}()
+	go b.runWSEventLoop(stop)
+}
+
+func encodeTextQuery(text string) string {
+	return url.QueryEscape(text)
+}

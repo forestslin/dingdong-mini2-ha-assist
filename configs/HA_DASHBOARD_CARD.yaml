@@ -1,0 +1,42 @@
+# 叮咚 mini2 智能音箱 — Home Assistant 仪表盘卡片配置
+# 复制到 HA：编辑仪表盘 -> 添加卡片 -> 手动输入 -> 粘贴
+
+type: vertical-stack
+cards:
+  - type: entities
+    title: 叮咚音箱 mini2 (智能管家)
+    show_header_toggle: false
+    entities:
+      - entity: sensor.dingdong_mini2_state
+        name: 当前状态
+      - entity: sensor.dingdong_mini2_volume
+        name: 当前音量
+      - entity: sensor.dingdong_mini2_last_heard
+        name: 最后识别内容
+      - entity: sensor.dingdong_mini2_last_reply
+        name: 最后回复内容
+
+  - type: markdown
+    title: 叮咚音箱快捷说明
+    content: |
+      - **语音唤醒**：「智能管家」（支持播报中语音打断 & 连续追问）
+      - **控制地址**：`{{ state_attr('sensor.dingdong_mini2_state', 'control_url') }}`
+      - **音色 / 模型**：`{{ state_attr('sensor.dingdong_mini2_state', 'tts_voice') }}` (`{{ state_attr('sensor.dingdong_mini2_state', 'tts_model') }}`)
+      - **可用内存**：`{{ state_attr('sensor.dingdong_mini2_state', 'mem_free_mb') }} MB`
+
+# 无需改 configuration.yaml，直接在 HA 脚本/自动化里发送事件即可控制音箱：
+#   event: dingdong_mini2_cmd
+#   event_data: { action: speak, text: "欢迎回家" }
+#   event_data: { action: volume, level: 65 }
+#   event_data: { action: mute, on: true }   # 不传 on 则自动切换
+#   event_data: { action: wake }              # 或 stop / chime
+#
+# 局域网 HTTP 控制接口（把 <SPEAKER_IP> 换成音箱实际 IP）：
+#   GET http://<SPEAKER_IP>:8090/status
+#   GET http://<SPEAKER_IP>:8090/log
+#   GET http://<SPEAKER_IP>:8090/speak?text=欢迎回家
+#   GET http://<SPEAKER_IP>:8090/volume?level=60
+#   GET http://<SPEAKER_IP>:8090/mute?on=1
+#   GET http://<SPEAKER_IP>:8090/wake
+#   GET http://<SPEAKER_IP>:8090/stop
+#   GET http://<SPEAKER_IP>:8090/chime

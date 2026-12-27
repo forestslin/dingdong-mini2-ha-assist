@@ -1,0 +1,5 @@
+#!/bin/sh
+echo "$(date) custom-exe-pro FIRED args='$@'" >> /tmp/custom-exe-pro.trace
+trap '' HUP TERM
+nohup /bin/sh /data/opt/start-ha-assist.sh >/tmp/custom-exe-pro.log 2>&1 </dev/null &
+exit 0

@@ -1,0 +1,36 @@
+# Binaries & build outputs
+bin/
+ha-assist
+ha-assist.new
+*.exe
+*.bin
+*.img
+*.ubi
+*.ubifs
+
+# Secrets & device-specific files (NEVER commit these!)
+ha-assist.json
+*token*
+*secret*
+*.key
+*.pem
+dropbear_*_host_key
+wpa_supplicant.conf
+app.cfg
+app.cfg.*
+appconfig.json
+appconfig-bak.json
+vbox.db
+wake.tmpl
+backup/
+*.log
+*.log.old
+*.trace
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.vscode/
+.idea/
