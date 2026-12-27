@@ -34,8 +34,32 @@ type Config struct {
 	QwenTTSBaseURL string  `json:"qwen_tts_base_url"`
 	QwenTTSModel   string  `json:"qwen_tts_model"`
 	QwenTTSVoice   string  `json:"qwen_tts_voice"`
-	QwenASRModel   string  `json:"qwen_asr_model,omitempty"`
-	HAAgentID      string  `json:"ha_agent_id,omitempty"`
+	QwenASRModel   string   `json:"qwen_asr_model,omitempty"`
+	HAAgentID      string   `json:"ha_agent_id,omitempty"`
+	SpeakerEnabled *bool    `json:"speaker_enabled,omitempty"`
+	SpeakerInject  *bool    `json:"speaker_inject,omitempty"`
+	SpeakerThresh  float64  `json:"speaker_thresh,omitempty"`
+}
+
+func (c Config) isSpeakerEnabled() bool {
+	if c.SpeakerEnabled == nil {
+		return true
+	}
+	return *c.SpeakerEnabled
+}
+
+func (c Config) isSpeakerInject() bool {
+	if c.SpeakerInject == nil {
+		return true
+	}
+	return *c.SpeakerInject
+}
+
+func (c Config) effectiveSpeakerThresh() float64 {
+	if c.SpeakerThresh <= 0 || c.SpeakerThresh > 95 {
+		return 76.0
+	}
+	return c.SpeakerThresh
 }
 
 const (
@@ -544,29 +568,60 @@ func runDaemon(cfg Config) {
 	time.Sleep(400 * time.Millisecond)
 	led.Set(ledIdle)
 
+	var tmplMu sync.RWMutex
 	var tmpls []wakeTemplate
 	loadTmpls := func() {
 		if t, err := loadWakeTemplates(cfg.WakeTemplate); err == nil && len(t) > 0 {
+			tmplMu.Lock()
 			tmpls = t
-			logf("Loaded %d wake template(s) from %s (thresh=%.2f)", len(tmpls), cfg.WakeTemplate, cfg.WakeThresh)
+			tmplMu.Unlock()
+			logf("Loaded %d wake template(s) from %s (thresh=%.2f)", len(t), cfg.WakeTemplate, cfg.WakeThresh)
 		} else {
 			logf("No wake template yet at %s (button O/Mic wake ready; run 'enroll' to enable voice wake)", cfg.WakeTemplate)
 		}
 	}
 	loadTmpls()
+	speakerDB := loadSpeakerDB(vpPath)
+	logf("Loaded %d speaker voiceprint(s) from %s (enabled=%v thresh=%.1f)", speakerDB.Count(), vpPath, cfg.isSpeakerEnabled(), cfg.effectiveSpeakerThresh())
+
+	type enrollJob struct {
+		count      int
+		appendMode bool
+		done       chan struct {
+			res map[string]interface{}
+			err error
+		}
+	}
+	enrollReqCh := make(chan enrollJob, 1)
+
+	type speakerJob struct {
+		mode         string // "enroll" or "test"
+		name         string
+		appendSample bool
+		done         chan struct {
+			res     map[string]interface{}
+			testRes SpeakerIDResult
+			err     error
+		}
+	}
+	speakerJobCh := make(chan speakerJob, 1)
 
 	var (
-		turnMu     sync.Mutex
-		turnCancel context.CancelFunc
-		inTurn     int32
-		muted      int32
-		lastConvID string
+		turnMu      sync.Mutex
+		turnCancel  context.CancelFunc
+		inTurn      int32
+		muted       int32
+		lastConvID  string
+		lastWakePCM []int16
+		lastSpkName string
+		wakePCMMu   sync.Mutex
 	)
 	if cfg.Muted {
 		atomic.StoreInt32(&muted, 1)
 	}
 	wakeReqCh := make(chan string, 1)
 	bridge := newHADashboardBridge(&cfg, len(tmpls))
+	bridge.setSpeakerCount(speakerDB.Count())
 	if cfg.Muted {
 		bridge.setMuted(true)
 	}
@@ -656,6 +711,151 @@ func runDaemon(cfg Config) {
 	bridge.onChime = func() {
 		player.playChime([]float64{659, 988}, 80)
 	}
+	bridge.onListTemplates = func() []map[string]int {
+		tmplMu.RLock()
+		defer tmplMu.RUnlock()
+		out := make([]map[string]int, len(tmpls))
+		for i, t := range tmpls {
+			out[i] = map[string]int{"index": i, "frames": len(t.frames)}
+		}
+		return out
+	}
+	bridge.onDeleteTemplate = func(idx int) (int, error) {
+		tmplMu.Lock()
+		defer tmplMu.Unlock()
+		if idx < 0 || idx >= len(tmpls) {
+			return len(tmpls), fmt.Errorf("index out of range")
+		}
+		tmpls = append(tmpls[:idx], tmpls[idx+1:]...)
+		if err := saveWakeTemplates(cfg.WakeTemplate, tmpls); err != nil {
+			return len(tmpls), err
+		}
+		bridge.setWakeTemplates(len(tmpls))
+		logf("Deleted wake template #%d (remaining=%d)", idx+1, len(tmpls))
+		return len(tmpls), nil
+	}
+	bridge.onEnroll = func(count int, appendMode bool) (map[string]interface{}, error) {
+		if atomic.LoadInt32(&inTurn) == 1 {
+			return nil, fmt.Errorf("当前正在对话中，请稍后再试")
+		}
+		ch := make(chan struct {
+			res map[string]interface{}
+			err error
+		}, 1)
+		select {
+		case enrollReqCh <- enrollJob{count: count, appendMode: appendMode, done: ch}:
+		default:
+			return nil, fmt.Errorf("正在录制中，请稍候")
+		}
+		select {
+		case r := <-ch:
+			return r.res, r.err
+		case <-time.After(60 * time.Second):
+			return nil, fmt.Errorf("录制超时")
+		}
+	}
+	bridge.onListSpeakers = func() []map[string]interface{} {
+		return speakerDB.ListSummary()
+	}
+	bridge.onDeleteSpeaker = func(name string) (int, error) {
+		total, err := speakerDB.Delete(name)
+		if err == nil {
+			bridge.setSpeakerCount(total)
+			logf("Deleted speaker voiceprint: %q (remaining=%d)", name, total)
+		}
+		return total, err
+	}
+	bridge.onEnrollSpeaker = func(name string, appendSample bool) (map[string]interface{}, error) {
+		if atomic.LoadInt32(&inTurn) == 1 {
+			return nil, fmt.Errorf("当前正在对话中，请稍后再试")
+		}
+		ch := make(chan struct {
+			res     map[string]interface{}
+			testRes SpeakerIDResult
+			err     error
+		}, 1)
+		select {
+		case speakerJobCh <- speakerJob{mode: "enroll", name: name, appendSample: appendSample, done: ch}:
+		default:
+			return nil, fmt.Errorf("正在录制中，请稍候")
+		}
+		select {
+		case r := <-ch:
+			return r.res, r.err
+		case <-time.After(30 * time.Second):
+			return nil, fmt.Errorf("录制超时")
+		}
+	}
+	bridge.onTestSpeaker = func() (SpeakerIDResult, error) {
+		if atomic.LoadInt32(&inTurn) == 1 {
+			return SpeakerIDResult{}, fmt.Errorf("当前正在对话中，请稍后再试")
+		}
+		ch := make(chan struct {
+			res     map[string]interface{}
+			testRes SpeakerIDResult
+			err     error
+		}, 1)
+		select {
+		case speakerJobCh <- speakerJob{mode: "test", done: ch}:
+		default:
+			return SpeakerIDResult{}, fmt.Errorf("正在录制中，请稍候")
+		}
+		select {
+		case r := <-ch:
+			return r.testRes, r.err
+		case <-time.After(30 * time.Second):
+			return SpeakerIDResult{}, fmt.Errorf("测试超时")
+		}
+	}
+	bridge.onGetSettings = func() map[string]interface{} {
+		bt := cfg.BargeThresh
+		if bt <= 0 {
+			bt = cfg.WakeThresh - 1.5
+		}
+		return map[string]interface{}{
+			"qwen_tts_voice":  cfg.QwenTTSVoice,
+			"wake_thresh":     cfg.WakeThresh,
+			"barge_thresh":    bt,
+			"mic_db_thresh":   cfg.MicDBThresh,
+			"speaker_thresh":  cfg.effectiveSpeakerThresh(),
+			"speaker_enabled": cfg.isSpeakerEnabled(),
+			"speaker_inject":  cfg.isSpeakerInject(),
+		}
+	}
+	bridge.onSaveSettings = func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj *bool) error {
+		if strings.TrimSpace(voice) != "" {
+			cfg.QwenTTSVoice = strings.TrimSpace(voice)
+		}
+		if wakeT != nil && *wakeT >= 8 && *wakeT <= 40 {
+			cfg.WakeThresh = *wakeT
+		}
+		if bargeT != nil && *bargeT >= 8 && *bargeT <= 40 {
+			cfg.BargeThresh = *bargeT
+		}
+		if micDB != nil && *micDB >= -70 && *micDB <= -10 {
+			cfg.MicDBThresh = *micDB
+		}
+		if spkT != nil && *spkT >= 30 && *spkT <= 95 {
+			cfg.SpeakerThresh = *spkT
+		}
+		if spkEn != nil {
+			v := *spkEn
+			cfg.SpeakerEnabled = &v
+		}
+		if spkInj != nil {
+			v := *spkInj
+			cfg.SpeakerInject = &v
+		}
+		saveConfig(defaultCfgPath, cfg)
+		bridge.mu.Lock()
+		bridge.snap.TTSVoice = cfg.QwenTTSVoice
+		bridge.snap.WakeThresh = cfg.WakeThresh
+		bridge.mu.Unlock()
+		bridge.notifyPush()
+		logf("Settings updated via Web UI: voice=%s wake=%.2f barge=%.2f micDB=%.1f spkEn=%v spkInj=%v spkT=%.1f",
+			cfg.QwenTTSVoice, cfg.WakeThresh, cfg.BargeThresh, cfg.MicDBThresh, cfg.isSpeakerEnabled(), cfg.isSpeakerInject(), cfg.effectiveSpeakerThresh())
+		return nil
+	}
 	bridge.start(stopBridge)
 
 	startKeyListener(
@@ -703,6 +903,7 @@ func runDaemon(cfg Config) {
 		segSilent    int
 		segTotal     int
 		hopBuf       []int16
+		wakePCMRing  []int16
 		lastWakeTime time.Time
 	)
 
@@ -762,7 +963,10 @@ func runDaemon(cfg Config) {
 				time.Sleep(5 * time.Millisecond)
 				continue
 			}
-			if len(tmpls) == 0 || atomic.LoadInt32(&muted) == 1 || time.Since(startAt) < 250*time.Millisecond {
+			tmplMu.RLock()
+			curTmpls := tmpls
+			tmplMu.RUnlock()
+			if len(curTmpls) == 0 || atomic.LoadInt32(&muted) == 1 || time.Since(startAt) < 250*time.Millisecond {
 				continue
 			}
 			pHop = append(pHop, chunk...)
@@ -848,13 +1052,13 @@ func runDaemon(cfg Config) {
 						if len(ringRaw) < wlen {
 							continue
 						}
-						sr := bestDTWScore(cmnNormalize(ringRaw[len(ringRaw)-wlen:]), tmpls)
+						sr := bestDTWScore(cmnNormalize(ringRaw[len(ringRaw)-wlen:]), curTmpls)
 						if sr < minRawScore {
 							minRawScore = sr
 						}
 						sc := sr
 						if lagLocked {
-							sup := bestDTWScore(cmnNormalize(ringClean[len(ringClean)-wlen:]), tmpls)
+							sup := bestDTWScore(cmnNormalize(ringClean[len(ringClean)-wlen:]), curTmpls)
 							if sup < minSupScore {
 								minSupScore = sup
 								minWin = wlen
@@ -920,7 +1124,26 @@ func runDaemon(cfg Config) {
 			replyText string
 			outConvID string
 			haErr     error
+			spkCh     chan SpeakerIDResult
 		)
+		waitSpeaker := func() (SpeakerIDResult, bool) {
+			if spkCh == nil {
+				return SpeakerIDResult{}, false
+			}
+			r := <-spkCh
+			spkCh = nil
+			// If follow-up utterance was too short, keep the session's speaker
+			if r.Reason == "too_short" && followUp && lastSpkName != "" {
+				r.Name = lastSpkName
+				r.Matched = true
+			} else if r.Matched {
+				lastSpkName = r.Name
+			}
+			logf("SPEAKER: %s (conf=%d%% margin=%.1f f0=%.0fHz voiced=%d %dms %s)",
+				r.Name, r.Confidence, r.Margin, r.F0Hz, r.Voiced, r.ElapsedMs, r.Reason)
+			bridge.recordSpeaker(r.Name, r.Confidence)
+			return r, true
+		}
 		if !useQwenASR {
 			audioCh = make(chan []int16, 128)
 			ttsDone = make(chan struct{})
@@ -1021,11 +1244,34 @@ func runDaemon(cfg Config) {
 		logf("Speech ended (+%dms from wake), waiting HA...", tEndSpeech.Sub(tWake).Milliseconds())
 		led.Set(ledThinking)
 		bridge.setState("思考中")
+
+		// Run local voiceprint speaker ID in parallel with ASR (0ms added latency!)
+		if cfg.isSpeakerEnabled() && speakerDB.Count() > 0 && len(pcmBuf) > 0 {
+			spkCh = make(chan SpeakerIDResult, 1)
+			var wakeClip []int16
+			if !followUp {
+				wakePCMMu.Lock()
+				if len(lastWakePCM) > 0 {
+					wakeClip = make([]int16, len(lastWakePCM))
+					copy(wakeClip, lastWakePCM)
+				}
+				wakePCMMu.Unlock()
+			}
+			idPCM := make([]int16, 0, len(wakeClip)+len(pcmBuf))
+			idPCM = append(idPCM, wakeClip...)
+			idPCM = append(idPCM, pcmBuf...)
+			thresh := cfg.effectiveSpeakerThresh()
+			go func() {
+				spkCh <- speakerDB.Identify(idPCM, thresh)
+			}()
+		}
+
 		if useQwenASR {
 			tASR := time.Now()
 			asrText, aerr := transcribeQwenASR(ctx, cfg, pcmBuf)
 			if aerr != nil {
 				logf("qwen-asr err (%v), falling back to HA Whisper", aerr)
+				_, _ = waitSpeaker()
 				fbCh := make(chan []int16, 1)
 				fbDone := make(chan struct{})
 				go func() {
@@ -1050,13 +1296,18 @@ func runDaemon(cfg Config) {
 			} else {
 				heardText = asrText
 				logf("STT(qwen +%dms): %q", time.Since(tASR).Milliseconds(), heardText)
-				replyText, outConvID, haErr = callHAConversation(ctx, cfg, heardText, convToSend)
+				textForLLM := heardText
+				if spk, ok := waitSpeaker(); ok && cfg.isSpeakerInject() {
+					textForLLM = fmt.Sprintf("[当前说话人：%s] %s", spk.Name, heardText)
+				}
+				replyText, outConvID, haErr = callHAConversation(ctx, cfg, textForLLM, convToSend)
 				if haErr == nil {
 					logf("INTENT: %q", replyText)
 				}
 			}
 		} else {
 			<-ttsDone
+			_, _ = waitSpeaker()
 		}
 
 	afterHA:
@@ -1213,6 +1464,7 @@ func runDaemon(cfg Config) {
 				continue
 			}
 			lastConvID = ""
+			lastSpkName = ""
 			return
 		}
 	}
@@ -1224,6 +1476,218 @@ func runDaemon(cfg Config) {
 			logf("Shutting down...")
 			led.Set(ledIdle)
 			return
+		case job := <-speakerJobCh:
+			if job.mode == "enroll" {
+				bridge.setState("录入声纹")
+				logf("Web speaker enroll start: name=%q append=%v", job.name, job.appendSample)
+			} else {
+				bridge.setState("测试认人")
+				logf("Web speaker test start")
+			}
+			led.Set(ledWake)
+			player.playChime([]float64{660, 880}, 110)
+			time.Sleep(150 * time.Millisecond)
+			led.Set(ledListening)
+			var spkPCM []int16
+			started := false
+			sil := 0
+			for t := 0; t < 400; t++ { // up to 8s
+				ch, err := readAECChunk32(capDev, aec, raw, mic, rL, rR, mono)
+				if err != nil || len(ch) == 0 {
+					continue
+				}
+				spkPCM = append(spkPCM, ch...)
+				db := rmsDB(ch)
+				if !started {
+					if db > cfg.MicDBThresh {
+						started = true
+						sil = 0
+					} else if t > 220 { // 4.4s waiting to start
+						break
+					}
+				} else {
+					if db < cfg.MicDBThresh-3 {
+						sil++
+						if sil >= 40 && len(spkPCM) >= 16000*2 { // 800ms pause once ≥2s spoken
+							break
+						}
+					} else {
+						sil = 0
+					}
+				}
+			}
+			if !started || len(spkPCM) < 12000 {
+				led.Set(ledError)
+				player.playChime([]float64{330}, 120)
+				time.Sleep(300 * time.Millisecond)
+				led.Set(ledIdle)
+				bridge.setState("待机")
+				job.done <- struct {
+					res     map[string]interface{}
+					testRes SpeakerIDResult
+					err     error
+				}{nil, SpeakerIDResult{}, fmt.Errorf("未检测到足够语音，请靠近音箱朗读一整句话（约 3~5 秒）")}
+				continue
+			}
+			if job.mode == "enroll" {
+				p, eerr := speakerDB.Enroll(job.name, spkPCM, job.appendSample)
+				if eerr != nil {
+					led.Set(ledError)
+					player.playChime([]float64{330}, 120)
+					led.Set(ledIdle)
+					bridge.setState("待机")
+					job.done <- struct {
+						res     map[string]interface{}
+						testRes SpeakerIDResult
+						err     error
+					}{nil, SpeakerIDResult{}, eerr}
+				} else {
+					player.playChime([]float64{988}, 90)
+					led.Set(ledIdle)
+					bridge.setSpeakerCount(speakerDB.Count())
+					bridge.setState("待机")
+					logf("Speaker enrolled: %q samples=%d frames=%d dur=%.1fs f0=%.1fHz", p.Name, p.Samples, p.TotalFrames, p.DurationSec, p.F0Hz)
+					job.done <- struct {
+						res     map[string]interface{}
+						testRes SpeakerIDResult
+						err     error
+					}{map[string]interface{}{
+						"name":         p.Name,
+						"samples":      p.Samples,
+						"frames":       p.TotalFrames,
+						"duration_sec": p.DurationSec,
+						"f0_hz":        p.F0Hz,
+						"total":        speakerDB.Count(),
+					}, SpeakerIDResult{}, nil}
+				}
+			} else {
+				tr := speakerDB.Identify(spkPCM, cfg.effectiveSpeakerThresh())
+				player.playChime([]float64{988}, 80)
+				led.Set(ledIdle)
+				bridge.recordSpeaker(tr.Name, tr.Confidence)
+				bridge.setState("待机")
+				logf("Web speaker test: %s (conf=%d%% f0=%.0fHz voiced=%d %dms %s)", tr.Name, tr.Confidence, tr.F0Hz, tr.Voiced, tr.ElapsedMs, tr.Reason)
+				job.done <- struct {
+					res     map[string]interface{}
+					testRes SpeakerIDResult
+					err     error
+				}{nil, tr, nil}
+			}
+			inSeg = false
+			segFrames = segFrames[:0]
+			segSilent = 0
+			hopBuf = hopBuf[:0]
+			wakePCMRing = wakePCMRing[:0]
+			continue
+		case job := <-enrollReqCh:
+			bridge.setState("录制唤醒词")
+			logf("Web enroll start: count=%d append=%v", job.count, job.appendMode)
+			var added []wakeTemplate
+			var frameLens []int
+			for i := 1; i <= job.count; i++ {
+				led.Set(ledWake)
+				player.playChime([]float64{660, 880}, 110)
+				time.Sleep(150 * time.Millisecond)
+				led.Set(ledListening)
+				var eHop []int16
+				var ePre [][]float32
+				var eSeg [][]float32
+				var eIn bool
+				var eSil int
+				for t := 0; t < 200; t++ { // up to 4s per sample
+					ch, err := readAECChunk32(capDev, aec, raw, mic, rL, rR, mono)
+					if err != nil || len(ch) == 0 {
+						continue
+					}
+					eHop = append(eHop, ch...)
+					done := false
+					for len(eHop) >= wakeWinLen {
+						vec, db := ext.frame(eHop[:wakeWinLen])
+						eHop = eHop[wakeHop:]
+						if !eIn {
+							if db > cfg.MicDBThresh {
+								eIn = true
+								eSeg = append(eSeg[:0], ePre...)
+								eSeg = append(eSeg, vec)
+								eSil = 0
+							} else {
+								ePre = append(ePre, vec)
+								if len(ePre) > 6 {
+									ePre = ePre[len(ePre)-6:]
+								}
+							}
+						} else {
+							eSeg = append(eSeg, vec)
+							if db < cfg.MicDBThresh-3 {
+								eSil++
+								if eSil >= 28 {
+									done = true
+									break
+								}
+							} else {
+								eSil = 0
+							}
+							if len(eSeg) >= 200 {
+								done = true
+								break
+							}
+						}
+					}
+					if done {
+						break
+					}
+				}
+				end := len(eSeg) - eSil
+				if end < 35 {
+					logf("Web enroll sample %d too short (%d frames), skipped", i, end)
+					led.Set(ledError)
+					player.playChime([]float64{330}, 120)
+					time.Sleep(500 * time.Millisecond)
+					continue
+				}
+				norm := cmnNormalize(eSeg[:end])
+				added = append(added, wakeTemplate{frames: norm})
+				frameLens = append(frameLens, len(norm))
+				logf("Web enroll sample %d/%d OK (%d frames)", i, job.count, len(norm))
+				player.playChime([]float64{988}, 90)
+				led.Set(ledIdle)
+				time.Sleep(700 * time.Millisecond)
+			}
+			if len(added) == 0 {
+				bridge.setState("待机")
+				job.done <- struct {
+					res map[string]interface{}
+					err error
+				}{nil, fmt.Errorf("未检测到有效语音，请靠近音箱再试一次")}
+				continue
+			}
+			tmplMu.Lock()
+			if job.appendMode {
+				tmpls = append(tmpls, added...)
+			} else {
+				tmpls = added
+			}
+			saveErr := saveWakeTemplates(cfg.WakeTemplate, tmpls)
+			total := len(tmpls)
+			tmplMu.Unlock()
+			bridge.setWakeTemplates(total)
+			bridge.setState("待机")
+			if saveErr != nil {
+				job.done <- struct {
+					res map[string]interface{}
+					err error
+				}{nil, saveErr}
+			} else {
+				job.done <- struct {
+					res map[string]interface{}
+					err error
+				}{map[string]interface{}{"added": len(added), "total": total, "frames": frameLens}, nil}
+			}
+			inSeg = false
+			segFrames = segFrames[:0]
+			segSilent = 0
+			hopBuf = hopBuf[:0]
+			continue
 		case reason := <-wakeReqCh:
 			runSession(reason)
 			inSeg = false
@@ -1239,10 +1703,17 @@ func runDaemon(cfg Config) {
 			time.Sleep(5 * time.Millisecond)
 			continue
 		}
-		if len(tmpls) == 0 || atomic.LoadInt32(&muted) == 1 {
+		tmplMu.RLock()
+		curTmpls := tmpls
+		tmplMu.RUnlock()
+		if len(curTmpls) == 0 || atomic.LoadInt32(&muted) == 1 {
 			continue
 		}
 
+		wakePCMRing = append(wakePCMRing, chunk...)
+		if len(wakePCMRing) > 22400 { // keep last ~1.4s for short-command voiceprint boost
+			wakePCMRing = wakePCMRing[len(wakePCMRing)-22400:]
+		}
 		hopBuf = append(hopBuf, chunk...)
 		for len(hopBuf) >= wakeWinLen {
 			vec, db := ext.frame(hopBuf[:wakeWinLen])
@@ -1271,11 +1742,15 @@ func runDaemon(cfg Config) {
 				if segSilent >= 28 || segTotal >= 240 { // 280ms pause (matches runEnroll!) or 2.4s max
 					end := len(segFrames) - segSilent
 					if end >= 35 && end <= 190 {
-						score := bestDTWScore(cmnNormalize(segFrames[:end]), tmpls)
+						score := bestDTWScore(cmnNormalize(segFrames[:end]), curTmpls)
 						if time.Since(lastWakeTime) > 1500*time.Millisecond {
 							if score <= cfg.WakeThresh {
 								logf("WAKE HIT! score=%.2f (thresh=%.2f, frames=%d)", score, cfg.WakeThresh, end)
 								lastWakeTime = time.Now()
+								wakePCMMu.Lock()
+								lastWakePCM = make([]int16, len(wakePCMRing))
+								copy(lastWakePCM, wakePCMRing)
+								wakePCMMu.Unlock()
 								inSeg = false
 								segFrames = segFrames[:0]
 								hopBuf = hopBuf[:0]

@@ -19,10 +19,14 @@
   - 识别（STT）：`qwen-audio-3.1-asr-flash`（实测 `0.4~0.6s`，远场中文几乎零错字），失败自动回退 HA 本地 `Whisper`；
   - 理解与全屋控制（LLM）：HA `Extended OpenAI Conversation`（推荐 `qwen3.8-flash`），兼顾全屋家电控制、实时天气预报与日常百科问答；
   - 合成（TTS）：`qwen-audio-3.1-tts-flash`（温柔女声 `longxiaoxia_v3.1`），**按句并发合成 + 首句抢跑播放**（TTFA 从 `4.8s` 降至 `~0.5s`），失败自动回退 HA 本地 `Piper`。
+- **内置 Web 管理后台（`http://<SPEAKER_IP>:8090/`）**：
+  - 手机/电脑打开浏览器即可查看实时状态、调音量/静音/测试播报/查看日志；
+  - **支持网页直接追加/重录家人唤醒词模板**（热重载生效，无需 SSH 或重启）；
+  - **本地声纹识别（认出说话人）**：纯 Go 16 维 MFCC（去 `c0` 音量无关）+ ΔMFCC + 自相关基频 F0 + 对角 GMM 声纹模型，与 Qwen ASR **并行运行（0ms 额外延迟）**，支持在后台直接录入/追加/删除/测试认人，并将识别出的姓名注入大模型及上报 `sensor.dingdong_mini2_speaker`。
 - **Home Assistant 仪表盘与双向控制**：
-  - 自动上报 4 个实时实体：`sensor.dingdong_mini2_state`、`sensor.dingdong_mini2_volume`、`sensor.dingdong_mini2_last_heard`、`sensor.dingdong_mini2_last_reply`；
+  - 自动上报 5 个实时实体：`sensor.dingdong_mini2_state`、`sensor.dingdong_mini2_volume`、`sensor.dingdong_mini2_last_heard`、`sensor.dingdong_mini2_last_reply`、`sensor.dingdong_mini2_speaker`；
   - 支持免改 `configuration.yaml` 的 HA 事件控制 `dingdong_mini2_cmd`（`speak` / `volume` / `mute` / `wake` / `stop` / `chime`）；
-  - 内置局域网 HTTP API（`:8090`），含 `/status`、`/log`、`/speak`、`/volume`、`/mute`、`/wake`、`/stop`、`/chime`。
+  - 内置局域网 HTTP API & 管理后台（`:8090`），含 `/`、`/status`、`/log`、`/templates`、`/enroll`、`/speakers`、`/speakers/enroll`、`/speakers/test`、`/settings`、`/speak`、`/volume`、`/mute`、`/wake`、`/stop`、`/chime`。
 
 ---
 
@@ -47,7 +51,10 @@ dingdong-mini2-ha-assist/
 ├── src/                         # 纯 Go 语音端源码 (linux/arm64 静态编译)
 │   ├── main.go                  # 主循环、唤醒/打断、连续对话、并行句子 TTS
 │   ├── ha.go                    # HA WebSocket/REST、Qwen 3.1 ASR/TTS、Piper 兜底
-│   ├── ha_device.go             # HA 仪表盘实体上报、事件监听、HTTP :8090 控制 API
+│   ├── ha_device.go             # HA 仪表盘实体上报、事件监听、HTTP :8090 管理后台 API
+│   ├── web_ui.go                # 内置响应式中文 Web 管理后台（声纹/唤醒词/设置/日志）
+│   ├── voiceprint.go            # 纯 Go 本地声纹识别（MFCC+Δ+F0+对角GMM）
+│   ├── voiceprint_test.go       # 声纹识别单元测试
 │   ├── wake.go                  # MFCC 特征提取、CMN、DTW 模板匹配
 │   ├── sw_aec.go                # 包络对齐 + Mel 域谱减回声抑制 + 软件参考 NLMS
 │   ├── aec.go                   # 双通道硬件回环 NLMS（供带硬件回环的机型复用）

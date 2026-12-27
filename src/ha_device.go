@@ -17,23 +17,26 @@ import (
 )
 
 type speakerSnapshot struct {
-	State         string `json:"state"`
-	IP            string `json:"ip"`
-	SSID          string `json:"ssid"`
-	Volume        int    `json:"volume"`
-	Muted         bool   `json:"muted"`
-	TTSVoice      string `json:"tts_voice"`
-	TTSModel      string `json:"tts_model"`
-	WakeThresh    float64 `json:"wake_thresh"`
-	WakeTemplates int    `json:"wake_templates"`
-	LastHeard     string `json:"last_heard"`
-	LastReply     string `json:"last_reply"`
-	LastWakeTime  string `json:"last_wake_time"`
-	LastTurnMs    int64  `json:"last_turn_ms"`
-	MemFreeMB     int    `json:"mem_free_mb"`
-	UptimeMin     int    `json:"uptime_min"`
-	ControlURL    string `json:"control_url"`
-	DeviceModel   string `json:"device_model"`
+	State           string  `json:"state"`
+	IP              string  `json:"ip"`
+	SSID            string  `json:"ssid"`
+	Volume          int     `json:"volume"`
+	Muted           bool    `json:"muted"`
+	TTSVoice        string  `json:"tts_voice"`
+	TTSModel        string  `json:"tts_model"`
+	WakeThresh      float64 `json:"wake_thresh"`
+	WakeTemplates   int     `json:"wake_templates"`
+	SpeakerCount    int     `json:"speaker_count"`
+	LastSpeaker     string  `json:"last_speaker"`
+	LastSpeakerConf int     `json:"last_speaker_conf"`
+	LastHeard       string  `json:"last_heard"`
+	LastReply       string  `json:"last_reply"`
+	LastWakeTime    string  `json:"last_wake_time"`
+	LastTurnMs      int64   `json:"last_turn_ms"`
+	MemFreeMB       int     `json:"mem_free_mb"`
+	UptimeMin       int     `json:"uptime_min"`
+	ControlURL      string  `json:"control_url"`
+	DeviceModel     string  `json:"device_model"`
 }
 
 type haDashboardBridge struct {
@@ -51,6 +54,16 @@ type haDashboardBridge struct {
 	onWake      func(reason string)
 	onStop      func()
 	onChime     func()
+
+	onListTemplates  func() []map[string]int
+	onDeleteTemplate func(idx int) (int, error)
+	onEnroll         func(count int, appendMode bool) (map[string]interface{}, error)
+	onListSpeakers   func() []map[string]interface{}
+	onDeleteSpeaker  func(name string) (int, error)
+	onEnrollSpeaker  func(name string, appendSample bool) (map[string]interface{}, error)
+	onTestSpeaker    func() (SpeakerIDResult, error)
+	onGetSettings    func() map[string]interface{}
+	onSaveSettings   func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj *bool) error
 }
 
 func newHADashboardBridge(cfg *Config, wakeTmplCount int) *haDashboardBridge {
@@ -76,6 +89,21 @@ func newHADashboardBridge(cfg *Config, wakeTmplCount int) *haDashboardBridge {
 func (b *haDashboardBridge) setWakeTemplates(n int) {
 	b.mu.Lock()
 	b.snap.WakeTemplates = n
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) setSpeakerCount(n int) {
+	b.mu.Lock()
+	b.snap.SpeakerCount = n
+	b.mu.Unlock()
+	b.notifyPush()
+}
+
+func (b *haDashboardBridge) recordSpeaker(name string, conf int) {
+	b.mu.Lock()
+	b.snap.LastSpeaker = name
+	b.snap.LastSpeakerConf = conf
 	b.mu.Unlock()
 	b.notifyPush()
 }
@@ -314,6 +342,18 @@ func (b *haDashboardBridge) pushAll() {
 		"unit_of_measurement": "%",
 		"icon":                "mdi:volume-high",
 	})
+
+	spkState := s.LastSpeaker
+	if spkState == "" {
+		spkState = "暂无"
+	}
+	b.postState("sensor.dingdong_mini2_speaker", spkState, map[string]interface{}{
+		"friendly_name":  "叮咚音箱说话人",
+		"icon":           "mdi:account-voice",
+		"confidence":     s.LastSpeakerConf,
+		"enrolled_count": s.SpeakerCount,
+		"time":           s.LastWakeTime,
+	})
 }
 
 func (b *haDashboardBridge) handleCommand(action, text string, level int, hasLevel bool, muted bool, hasMuted bool) (string, error) {
@@ -374,6 +414,14 @@ func (b *haDashboardBridge) startHTTPServer() {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(v)
 	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(webAdminHTML))
+	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		b.refreshSystemStats()
 		writeJSON(w, 200, b.snapshot())
@@ -457,6 +505,142 @@ func (b *haDashboardBridge) startHTTPServer() {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte(strings.Join(lines, "\n")))
+	})
+	mux.HandleFunc("/templates", func(w http.ResponseWriter, r *http.Request) {
+		if b.onListTemplates == nil {
+			writeJSON(w, 200, map[string]interface{}{"templates": []interface{}{}})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"templates": b.onListTemplates()})
+	})
+	mux.HandleFunc("/templates/delete", func(w http.ResponseWriter, r *http.Request) {
+		idx, err := strconv.Atoi(r.URL.Query().Get("index"))
+		if err != nil || idx < 0 {
+			writeJSON(w, 400, map[string]string{"error": "invalid index"})
+			return
+		}
+		if b.onDeleteTemplate == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		total, derr := b.onDeleteTemplate(idx)
+		if derr != nil {
+			writeJSON(w, 400, map[string]string{"error": derr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "total": total})
+	})
+	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
+		cnt := 3
+		if v := r.URL.Query().Get("count"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 8 {
+				cnt = n
+			}
+		}
+		appendMode := r.URL.Query().Get("append") != "0"
+		if b.onEnroll == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		res, err := b.onEnroll(cnt, appendMode)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+	mux.HandleFunc("/speakers", func(w http.ResponseWriter, r *http.Request) {
+		if b.onListSpeakers == nil {
+			writeJSON(w, 200, map[string]interface{}{"speakers": []interface{}{}})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"speakers": b.onListSpeakers()})
+	})
+	mux.HandleFunc("/speakers/delete", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing name"})
+			return
+		}
+		if b.onDeleteSpeaker == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		total, derr := b.onDeleteSpeaker(name)
+		if derr != nil {
+			writeJSON(w, 400, map[string]string{"error": derr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "total": total})
+	})
+	mux.HandleFunc("/speakers/enroll", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" && r.Body != nil {
+			var body struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			name = strings.TrimSpace(body.Name)
+		}
+		if name == "" {
+			writeJSON(w, 400, map[string]string{"error": "请输入姓名或称呼"})
+			return
+		}
+		appendSample := r.URL.Query().Get("append") == "1"
+		if b.onEnrollSpeaker == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		res, err := b.onEnrollSpeaker(name, appendSample)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+	mux.HandleFunc("/speakers/test", func(w http.ResponseWriter, r *http.Request) {
+		if b.onTestSpeaker == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		res, err := b.onTestSpeaker()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+	mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if b.onGetSettings == nil {
+				writeJSON(w, 200, map[string]interface{}{})
+				return
+			}
+			writeJSON(w, 200, b.onGetSettings())
+			return
+		}
+		var body struct {
+			QwenTTSVoice   string   `json:"qwen_tts_voice"`
+			WakeThresh     *float64 `json:"wake_thresh"`
+			BargeThresh    *float64 `json:"barge_thresh"`
+			MicDBThresh    *float64 `json:"mic_db_thresh"`
+			SpeakerThresh  *float64 `json:"speaker_thresh"`
+			SpeakerEnabled *bool    `json:"speaker_enabled"`
+			SpeakerInject  *bool    `json:"speaker_inject"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if b.onSaveSettings == nil {
+			writeJSON(w, 500, map[string]string{"error": "not available"})
+			return
+		}
+		if err := b.onSaveSettings(body.QwenTTSVoice, body.WakeThresh, body.BargeThresh, body.MicDBThresh, body.SpeakerThresh, body.SpeakerEnabled, body.SpeakerInject); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
 	})
 
 	go func() {
