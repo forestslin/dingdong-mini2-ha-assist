@@ -197,6 +197,9 @@ const webAdminHTML = `<!doctype html>
       <label style="font-size:13px;display:inline-flex;align-items:center;gap:6px">
         <input type="checkbox" id="cfgSpkInj" checked> 将说话人姓名传给大模型
       </label>
+      <label style="font-size:13px;display:inline-flex;align-items:center;gap:6px">
+        <input type="checkbox" id="cfgFollowUp"> 开启连续对话（默认关闭，仅播放音乐二次确认时自动追问一次）
+      </label>
     </div>
     <div class="row">
       <button onclick="saveSettings()">保存并立即生效</button>
@@ -480,6 +483,7 @@ async function loadSettings() {
   $('cfgSpkThresh').value = s.speaker_thresh ?? 65;
   $('cfgSpkEn').checked = s.speaker_enabled !== false;
   $('cfgSpkInj').checked = s.speaker_inject !== false;
+  $('cfgFollowUp').checked = !!s.follow_up_enabled;
   settingsLoaded = true;
 }
 
@@ -492,6 +496,7 @@ async function saveSettings() {
     speaker_thresh: parseFloat($('cfgSpkThresh').value),
     speaker_enabled: $('cfgSpkEn').checked,
     speaker_inject: $('cfgSpkInj').checked,
+    follow_up_enabled: $('cfgFollowUp').checked,
   };
   const res = await api('/settings', {
     method: 'POST',

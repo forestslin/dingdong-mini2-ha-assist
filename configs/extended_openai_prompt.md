@@ -3,7 +3,7 @@
 在 Home Assistant 的 `Extended OpenAI Conversation`（`千问大模型对话代理`）中推荐配置：
 
 - `chat_model`: `qwen3.8-flash`（注：`qwen-flash` 将于 `2027-03-01` 下架）
-- `max_tokens`: `160`
+- `max_tokens`: `1024`（工具调用 JSON 参数也计入输出 token，设为 1024 可避免多设备控制时报 `token length(160) exceeded`）
 
 ## Prompt 补充片段
 

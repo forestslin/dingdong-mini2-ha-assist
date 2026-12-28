@@ -401,21 +401,31 @@ func synthesizeQwenTTS(ctx context.Context, cfg Config, text string) ([]byte, st
 	}
 	body, _ := json.Marshal(payload)
 	endpoint := baseURL + "/api/v1/services/audio/tts/SpeechSynthesizer"
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+cfg.QwenTTSKey)
-	req.Header.Set("Content-Type", "application/json")
 	cli := &http.Client{Timeout: 15 * time.Second}
-	resp, err := cli.Do(req)
-	if err != nil {
-		return nil, "", err
+	var respBody []byte
+	var lastStatus int
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.QwenTTSKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
+		respBody, _ = io.ReadAll(resp.Body)
+		lastStatus = resp.StatusCode
+		_ = resp.Body.Close()
+		if lastStatus == 429 && attempt == 0 {
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		break
 	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("qwen-tts HTTP %d: %s", resp.StatusCode, string(respBody))
+	if lastStatus >= 300 {
+		return nil, "", fmt.Errorf("qwen-tts HTTP %d: %s", lastStatus, string(respBody))
 	}
 	var parsed struct {
 		Output struct {

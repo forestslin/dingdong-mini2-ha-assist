@@ -36,9 +36,17 @@ type Config struct {
 	QwenTTSVoice   string  `json:"qwen_tts_voice"`
 	QwenASRModel   string   `json:"qwen_asr_model,omitempty"`
 	HAAgentID      string   `json:"ha_agent_id,omitempty"`
-	SpeakerEnabled *bool    `json:"speaker_enabled,omitempty"`
-	SpeakerInject  *bool    `json:"speaker_inject,omitempty"`
-	SpeakerThresh  float64  `json:"speaker_thresh,omitempty"`
+	SpeakerEnabled  *bool    `json:"speaker_enabled,omitempty"`
+	SpeakerInject   *bool    `json:"speaker_inject,omitempty"`
+	SpeakerThresh   float64  `json:"speaker_thresh,omitempty"`
+	FollowUpEnabled *bool    `json:"follow_up_enabled,omitempty"`
+}
+
+func (c Config) isFollowUpEnabled() bool {
+	if c.FollowUpEnabled == nil {
+		return false // Off by default per user preference; re-wake with 「智能管家」
+	}
+	return *c.FollowUpEnabled
 }
 
 func (c Config) isSpeakerEnabled() bool {
@@ -543,6 +551,19 @@ func runEnroll(cfg Config, count int) {
 	logf("已保存 %d 条唤醒词模板 -> %s", len(tmpls), cfg.WakeTemplate)
 }
 
+func needsConfirmFollowUp(reply string) bool {
+	if reply == "" {
+		return false
+	}
+	keys := []string{"确定要在", "确认后我再", "确认后", "确认播放", "要放音乐吗", "放音乐吗", "放歌吗", "播放吗"}
+	for _, k := range keys {
+		if strings.Contains(reply, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func isGoodbyePhrase(text string) bool {
 	s := strings.TrimSpace(text)
 	if s == "" {
@@ -857,12 +878,13 @@ func runDaemon(cfg Config) {
 			"wake_thresh":     cfg.WakeThresh,
 			"barge_thresh":    bt,
 			"mic_db_thresh":   cfg.MicDBThresh,
-			"speaker_thresh":  cfg.effectiveSpeakerThresh(),
-			"speaker_enabled": cfg.isSpeakerEnabled(),
-			"speaker_inject":  cfg.isSpeakerInject(),
+			"speaker_thresh":    cfg.effectiveSpeakerThresh(),
+			"speaker_enabled":   cfg.isSpeakerEnabled(),
+			"speaker_inject":    cfg.isSpeakerInject(),
+			"follow_up_enabled": cfg.isFollowUpEnabled(),
 		}
 	}
-	bridge.onSaveSettings = func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj *bool) error {
+	bridge.onSaveSettings = func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj, followUpEn *bool) error {
 		if strings.TrimSpace(voice) != "" {
 			cfg.QwenTTSVoice = strings.TrimSpace(voice)
 		}
@@ -886,14 +908,18 @@ func runDaemon(cfg Config) {
 			v := *spkInj
 			cfg.SpeakerInject = &v
 		}
+		if followUpEn != nil {
+			v := *followUpEn
+			cfg.FollowUpEnabled = &v
+		}
 		saveConfig(defaultCfgPath, cfg)
 		bridge.mu.Lock()
 		bridge.snap.TTSVoice = cfg.QwenTTSVoice
 		bridge.snap.WakeThresh = cfg.WakeThresh
 		bridge.mu.Unlock()
 		bridge.notifyPush()
-		logf("Settings updated via Web UI: voice=%s wake=%.2f barge=%.2f micDB=%.1f spkEn=%v spkInj=%v spkT=%.1f",
-			cfg.QwenTTSVoice, cfg.WakeThresh, cfg.BargeThresh, cfg.MicDBThresh, cfg.isSpeakerEnabled(), cfg.isSpeakerInject(), cfg.effectiveSpeakerThresh())
+		logf("Settings updated via Web UI: voice=%s wake=%.2f barge=%.2f micDB=%.1f spkEn=%v spkInj=%v spkT=%.1f followUp=%v",
+			cfg.QwenTTSVoice, cfg.WakeThresh, cfg.BargeThresh, cfg.MicDBThresh, cfg.isSpeakerEnabled(), cfg.isSpeakerInject(), cfg.effectiveSpeakerThresh(), cfg.isFollowUpEnabled())
 		return nil
 	}
 	bridge.onListAlarms = func() ([]AlarmView, bool, string) {
@@ -1419,6 +1445,12 @@ func runDaemon(cfg Config) {
 			tASR := time.Now()
 			asrText, aerr := transcribeQwenASR(ctx, cfg, pcmBuf)
 			if aerr != nil {
+				if strings.Contains(aerr.Error(), "ASR_RESPONSE_HAVE_NO_WORDS") {
+					logf("QwenASR no speech (+%dms), returning to idle", time.Since(tASR).Milliseconds())
+					led.Set(ledIdle)
+					bridge.setState("待机")
+					return false, ""
+				}
 				logf("qwen-asr err (%v), falling back to HA Whisper", aerr)
 				_, _ = waitSpeaker()
 				fbCh := make(chan []int16, 1)
@@ -1474,7 +1506,7 @@ func runDaemon(cfg Config) {
 		if heardText != "" || replyText != "" {
 			bridge.recordTurn(heardText, replyText, tHAResp.Sub(tEndSpeech).Milliseconds())
 		}
-		wantFollowUp := !isGoodbyePhrase(heardText)
+		wantFollowUp := (cfg.isFollowUpEnabled() && !isGoodbyePhrase(heardText)) || needsConfirmFollowUp(replyText)
 		if cfg.QwenTTSKey != "" && replyText != "" {
 			chunks := splitSentencesForTTS(replyText)
 			type ttsItem struct {
@@ -1483,12 +1515,15 @@ func runDaemon(cfg Config) {
 				err   error
 				ms    int64
 			}
-			// Synthesize ALL sentence chunks concurrently in parallel — chunk #1 starts playing in ~0.5s!
+			// Limit concurrent TTS requests to 2 to avoid DashScope HTTP 429 throttling while keeping chunk #1 fast!
+			ttsSem := make(chan struct{}, 2)
 			chans := make([]chan ttsItem, len(chunks))
 			for i, seg := range chunks {
 				ch := make(chan ttsItem, 1)
 				chans[i] = ch
 				go func(text string, out chan<- ttsItem) {
+					ttsSem <- struct{}{}
+					defer func() { <-ttsSem }()
 					ts := time.Now()
 					d, ct, e := synthesizeQwenTTS(ctx, cfg, text)
 					out <- ttsItem{data: d, ctype: ct, err: e, ms: time.Since(ts).Milliseconds()}

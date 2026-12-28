@@ -72,7 +72,7 @@ type haDashboardBridge struct {
 	onToggleAlarm    func(id string, enabled bool) (AlarmItem, error)
 	onStopAlarm      func()
 	onGetSettings    func() map[string]interface{}
-	onSaveSettings   func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj *bool) error
+	onSaveSettings   func(voice string, wakeT, bargeT, micDB, spkT *float64, spkEn, spkInj, followUpEn *bool) error
 }
 
 func newHADashboardBridge(cfg *Config, wakeTmplCount int) *haDashboardBridge {
@@ -744,8 +744,9 @@ func (b *haDashboardBridge) startHTTPServer() {
 			BargeThresh    *float64 `json:"barge_thresh"`
 			MicDBThresh    *float64 `json:"mic_db_thresh"`
 			SpeakerThresh  *float64 `json:"speaker_thresh"`
-			SpeakerEnabled *bool    `json:"speaker_enabled"`
-			SpeakerInject  *bool    `json:"speaker_inject"`
+			SpeakerEnabled  *bool    `json:"speaker_enabled"`
+			SpeakerInject   *bool    `json:"speaker_inject"`
+			FollowUpEnabled *bool    `json:"follow_up_enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
@@ -755,7 +756,7 @@ func (b *haDashboardBridge) startHTTPServer() {
 			writeJSON(w, 500, map[string]string{"error": "not available"})
 			return
 		}
-		if err := b.onSaveSettings(body.QwenTTSVoice, body.WakeThresh, body.BargeThresh, body.MicDBThresh, body.SpeakerThresh, body.SpeakerEnabled, body.SpeakerInject); err != nil {
+		if err := b.onSaveSettings(body.QwenTTSVoice, body.WakeThresh, body.BargeThresh, body.MicDBThresh, body.SpeakerThresh, body.SpeakerEnabled, body.SpeakerInject, body.FollowUpEnabled); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
