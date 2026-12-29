@@ -20,6 +20,11 @@ import (
 	"github.com/hajimehoshi/go-mp3"
 )
 
+type CustomVoice struct {
+	Name string `json:"name"`
+	ID   string `json:"id"`
+}
+
 type Config struct {
 	HAURL          string  `json:"ha_url"`
 	HAToken        string  `json:"ha_token"`
@@ -34,6 +39,7 @@ type Config struct {
 	QwenTTSBaseURL string  `json:"qwen_tts_base_url"`
 	QwenTTSModel   string  `json:"qwen_tts_model"`
 	QwenTTSVoice   string  `json:"qwen_tts_voice"`
+	CustomVoices   []CustomVoice `json:"custom_voices,omitempty"`
 	QwenASRModel   string   `json:"qwen_asr_model,omitempty"`
 	HAAgentID      string   `json:"ha_agent_id,omitempty"`
 	SpeakerEnabled  *bool    `json:"speaker_enabled,omitempty"`
@@ -994,6 +1000,7 @@ func runDaemon(cfg Config) {
 		}
 		return map[string]interface{}{
 			"qwen_tts_voice":  cfg.QwenTTSVoice,
+			"custom_voices":   cfg.CustomVoices,
 			"wake_thresh":     cfg.WakeThresh,
 			"barge_thresh":    bt,
 			"mic_db_thresh":   cfg.MicDBThresh,

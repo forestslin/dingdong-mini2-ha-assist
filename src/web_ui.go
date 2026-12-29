@@ -504,6 +504,16 @@ async function loadSettings() {
   const s = res.data;
   const v = s.qwen_tts_voice || 'longxiaoxia_v3.1';
   const sel = $('cfgVoice');
+  const customs = Array.isArray(s.custom_voices) ? s.custom_voices : [];
+  customs.forEach(cv => {
+    if (!cv || !cv.id) return;
+    if (!Array.from(sel.options).some(o => o.value === cv.id)) {
+      const opt = document.createElement('option');
+      opt.value = cv.id;
+      opt.textContent = (cv.name || cv.id) + '（专属复刻音色）';
+      sel.appendChild(opt);
+    }
+  });
   let found = Array.from(sel.options).some(o => o.value === v);
   if (!found && v) {
     const opt = document.createElement('option');
