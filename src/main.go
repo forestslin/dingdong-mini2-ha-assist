@@ -1106,7 +1106,7 @@ func runDaemon(cfg Config) {
 		func() { stopTurn() },
 		func(delta int) {
 			cur := int(atomic.LoadInt32(&player.volPct))
-			applyLocalVolume(cur + delta*10)
+			applyLocalVolume(cur + delta*5)
 		},
 	)
 
