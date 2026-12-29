@@ -179,6 +179,9 @@ const webAdminHTML = `<!doctype html>
           <option value="longshuo_v3.1">longshuo_v3.1（沉稳男声）</option>
         </select>
       </label>
+      <label class="fld">自定义 / 复刻 voice_id（可选）
+        <input type="text" id="cfgVoiceCustom" placeholder="留空则使用左侧下拉音色">
+      </label>
       <label class="fld">唤醒阈值 wake_thresh
         <input type="number" step="0.1" id="cfgWake">
       </label>
@@ -499,7 +502,17 @@ async function loadSettings() {
   const res = await api('/settings');
   if (!res.ok) return;
   const s = res.data;
-  $('cfgVoice').value = s.qwen_tts_voice || 'longxiaoxia_v3.1';
+  const v = s.qwen_tts_voice || 'longxiaoxia_v3.1';
+  const sel = $('cfgVoice');
+  let found = Array.from(sel.options).some(o => o.value === v);
+  if (!found && v) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = '专属复刻音色 (' + v.slice(-8) + ')';
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+  $('cfgVoiceCustom').value = '';
   $('cfgWake').value = s.wake_thresh ?? 24.8;
   $('cfgBarge').value = s.barge_thresh ?? 25.6;
   $('cfgMicDB').value = s.mic_db_thresh ?? -44.0;
@@ -511,8 +524,10 @@ async function loadSettings() {
 }
 
 async function saveSettings() {
+  const customVoice = $('cfgVoiceCustom').value.trim();
+  const chosenVoice = customVoice || $('cfgVoice').value;
   const body = {
-    qwen_tts_voice: $('cfgVoice').value,
+    qwen_tts_voice: chosenVoice,
     wake_thresh: parseFloat($('cfgWake').value),
     barge_thresh: parseFloat($('cfgBarge').value),
     mic_db_thresh: parseFloat($('cfgMicDB').value),
