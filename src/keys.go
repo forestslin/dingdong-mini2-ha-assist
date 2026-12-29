@@ -14,10 +14,10 @@ const (
 	keyVolUp       = 115
 	keyVolDownMute = 113
 	keyVolDown     = 114
-	keyOButton     = 237 // Bluetooth / O circle button -> short: WAKE, long (>=450ms): VOICE BROADCAST
+	keyOButton     = 237 // Bluetooth / O circle button -> short: WAKE, long (>=2s): VOICE BROADCAST
 	keyMicMute     = 248 // Mic button -> WAKE / BARGE-IN
 	keyMoon        = 249 // Power / Moon button -> STOP / CANCEL
-	oHoldThreshold = 450 * time.Millisecond
+	oHoldThreshold = 2 * time.Second
 )
 
 func startKeyListener(onWake, onStop func(), onVol func(delta int)) {
