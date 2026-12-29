@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -283,6 +284,37 @@ func (p *peerCoord) broadcastSpeak(text string) int {
 				_ = resp.Body.Close()
 			}
 		}(peer.URL)
+	}
+	return len(peers)
+}
+
+// broadcastAudio sends a raw 16kHz WAV voice broadcast to every discovered peer asynchronously.
+func (p *peerCoord) broadcastAudio(wav []byte, from string) int {
+	peers := p.listPeers()
+	if len(wav) <= 44 || len(peers) == 0 {
+		return 0
+	}
+	cli := &http.Client{Timeout: 8 * time.Second}
+	q := url.QueryEscape(from)
+	for _, peer := range peers {
+		go func(info PeerInfo) {
+			req, err := http.NewRequest("POST", info.URL+"/intercom?from="+q, bytes.NewReader(wav))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Content-Type", "audio/wav")
+			resp, err := cli.Do(req)
+			if err != nil {
+				logf("Broadcast audio -> %s (%s) err: %v", info.Name, info.IP, err)
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				logf("Broadcast audio -> %s (%s) OK (%d bytes)", info.Name, info.IP, len(wav))
+			} else {
+				logf("Broadcast audio -> %s (%s) HTTP %d", info.Name, info.IP, resp.StatusCode)
+			}
+		}(peer)
 	}
 	return len(peers)
 }

@@ -21,6 +21,7 @@ const (
 	ledListening
 	ledThinking
 	ledSpeaking
+	ledBroadcast
 	ledStop
 	ledError
 )
@@ -215,6 +216,22 @@ func (l *ledController) applyLocked(st ledState) {
 			}
 		}
 		ledSendFrames(5, 0, nf, 0, data)
+
+	case ledBroadcast:
+		ledSetEn(true)
+		nf := 16
+		data := make([]byte, nf*36)
+		for f := 0; f < nf; f++ {
+			fr := data[f*36 : (f+1)*36]
+			v := 0.25 + 0.75*0.5*(1-math.Cos(2*math.Pi*float64(f)/float64(nf)))
+			r := byte(240 * v)
+			g := byte(195 * v)
+			b := byte(30 * v)
+			for i := 0; i < 12; i++ {
+				setLED(fr, i, r, g, b)
+			}
+		}
+		ledSendFrames(4, 0, nf, 0, data)
 
 	case ledStop, ledError:
 		ledSetEn(true)

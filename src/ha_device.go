@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -66,6 +67,7 @@ type haDashboardBridge struct {
 	onWake      func(reason string)
 	onStop      func()
 	onChime     func()
+	onIntercom  func(wav []byte, from string) error
 
 	onListTemplates  func() []map[string]int
 	onDeleteTemplate func(idx int) (int, error)
@@ -524,6 +526,34 @@ func (b *haDashboardBridge) startHTTPServer() {
 			relayed = b.peer.broadcastSpeak(txt)
 		}
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "relayed": relayed})
+	})
+	mux.HandleFunc("/intercom", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			writeJSON(w, 405, map[string]string{"error": "POST required"})
+			return
+		}
+		if b.onIntercom == nil {
+			writeJSON(w, 503, map[string]string{"error": "intercom not ready"})
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*1024*1024))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(data) <= 44 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
+			writeJSON(w, 400, map[string]string{"error": "expected WAV audio"})
+			return
+		}
+		from := strings.TrimSpace(r.URL.Query().Get("from"))
+		if from == "" {
+			from = "其他音箱"
+		}
+		if err := b.onIntercom(data, from); err != nil {
+			writeJSON(w, 503, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "bytes": len(data)})
 	})
 	mux.HandleFunc("/speak", func(w http.ResponseWriter, r *http.Request) {
 		txt := r.URL.Query().Get("text")

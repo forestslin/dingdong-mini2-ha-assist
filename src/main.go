@@ -718,6 +718,14 @@ func runDaemon(cfg Config) {
 		atomic.StoreInt32(&muted, 1)
 	}
 	wakeReqCh := make(chan string, 1)
+	bcastStartCh := make(chan struct{}, 1)
+	bcastStopCh := make(chan struct{}, 1)
+	var bcastActive int32
+	type intercomMsg struct {
+		wav  []byte
+		from string
+	}
+	intercomCh := make(chan intercomMsg, 4)
 	bridge = newHADashboardBridge(&cfg, len(tmpls))
 	peer := newPeerCoord(cfg.effectiveDeviceID(), cfg.Room, cfg.effectiveFriendlyName(), 8090, cfg.isPeerArbitrationEnabled())
 	peer.start()
@@ -788,6 +796,12 @@ func runDaemon(cfg Config) {
 
 	stopTurn := func() {
 		stopAlarmRing()
+		if atomic.CompareAndSwapInt32(&bcastActive, 1, 0) {
+			select {
+			case bcastStopCh <- struct{}{}:
+			default:
+			}
+		}
 		if player.slim != nil {
 			player.slim.pauseFromButton()
 		}
@@ -847,6 +861,36 @@ func runDaemon(cfg Config) {
 	bridge.onChime = func() {
 		player.playChime([]float64{659, 988}, 80)
 	}
+	bridge.onIntercom = func(wav []byte, from string) error {
+		select {
+		case intercomCh <- intercomMsg{wav: wav, from: from}:
+			return nil
+		default:
+			return fmt.Errorf("intercom queue full")
+		}
+	}
+	go func() {
+		for msg := range intercomCh {
+			logf("Received voice broadcast from %q (%d bytes)", msg.from, len(msg.wav))
+			bridge.setState("收到广播 · " + msg.from)
+			if player.slim != nil {
+				player.slim.setDucked(true)
+			}
+			led.Set(ledBroadcast)
+			player.playChime([]float64{784, 1046}, 85)
+			time.Sleep(80 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := player.playAudioBytes(ctx, msg.wav, "audio/wav"); err != nil {
+				logf("Intercom playback err: %v", err)
+			}
+			cancel()
+			if player.slim != nil {
+				player.slim.setDucked(false)
+			}
+			led.Set(ledIdle)
+			bridge.setState("待机")
+		}
+	}()
 	bridge.onListTemplates = func() []map[string]int {
 		tmplMu.RLock()
 		defer tmplMu.RUnlock()
@@ -1101,12 +1145,40 @@ func runDaemon(cfg Config) {
 		}
 	}()
 
-	startKeyListener(
+	startKeyListenerWithHold(
 		func() { triggerWake("button") },
 		func() { stopTurn() },
 		func(delta int) {
 			cur := int(atomic.LoadInt32(&player.volPct))
 			applyLocalVolume(cur + delta*5)
+		},
+		func() {
+			stopAlarmRing()
+			syncAlarmsToBridge()
+			if atomic.LoadInt32(&inTurn) == 1 {
+				turnMu.Lock()
+				if turnCancel != nil {
+					turnCancel()
+					turnCancel = nil
+				}
+				turnMu.Unlock()
+			}
+			select {
+			case <-bcastStopCh:
+			default:
+			}
+			atomic.StoreInt32(&bcastActive, 1)
+			select {
+			case bcastStartCh <- struct{}{}:
+			default:
+			}
+		},
+		func() {
+			atomic.StoreInt32(&bcastActive, 0)
+			select {
+			case bcastStopCh <- struct{}{}:
+			default:
+			}
 		},
 	)
 
@@ -1950,6 +2022,101 @@ func runDaemon(cfg Config) {
 					res map[string]interface{}
 					err error
 				}{map[string]interface{}{"added": len(added), "total": total, "frames": frameLens}, nil}
+			}
+			inSeg = false
+			segFrames = segFrames[:0]
+			segSilent = 0
+			hopBuf = hopBuf[:0]
+			continue
+		case <-bcastStartCh:
+			if atomic.LoadInt32(&bcastActive) == 0 {
+				continue
+			}
+			logf("=== VOICE BROADCAST RECORD START (hold O) ===")
+			bridge.setState("广播录音中")
+			if player.slim != nil {
+				player.slim.setDucked(true)
+			}
+			led.Set(ledBroadcast)
+			player.playChime([]float64{660, 990}, 55)
+			// Flush ~80ms of buffered ALSA capture frames so the start chime does not leak into the broadcast
+			for k := 0; k < 4; k++ {
+				_, _ = readAECChunk32(capDev, aec, raw, mic, rL, rR, mono)
+			}
+			var bPCM []int16
+			bStart := time.Now()
+			const maxBcastSamples = 16000 * 15
+			for atomic.LoadInt32(&bcastActive) == 1 && len(bPCM) < maxBcastSamples && time.Since(bStart) < 15*time.Second {
+				select {
+				case <-bcastStopCh:
+					atomic.StoreInt32(&bcastActive, 0)
+				default:
+				}
+				if atomic.LoadInt32(&bcastActive) == 0 {
+					break
+				}
+				bc, err := readAECChunk32(capDev, aec, raw, mic, rL, rR, mono)
+				if err != nil || len(bc) == 0 {
+					time.Sleep(5 * time.Millisecond)
+					continue
+				}
+				bPCM = append(bPCM, bc...)
+			}
+			atomic.StoreInt32(&bcastActive, 0)
+			// Trim trailing 60ms so button-release click is not sent
+			if len(bPCM) > 960 {
+				bPCM = bPCM[:len(bPCM)-960]
+			}
+			if len(bPCM) < 16000*35/100 { // < 350ms accidental hold
+				logf("Voice broadcast cancelled (too short: %d samples)", len(bPCM))
+				if player.slim != nil {
+					player.slim.setDucked(false)
+				}
+				led.Set(ledIdle)
+				bridge.setState("待机")
+			} else {
+				peak := 0
+				for _, s := range bPCM {
+					v := int(s)
+					if v < 0 {
+						v = -v
+					}
+					if v > peak {
+						peak = v
+					}
+				}
+				if peak >= 150 {
+					gain := 24000.0 / float64(peak)
+					if gain > 6.0 {
+						gain = 6.0
+					}
+					if gain > 1.0 {
+						for i, s := range bPCM {
+							v := float64(s) * gain
+							if v > 32767 {
+								bPCM[i] = 32767
+							} else if v < -32768 {
+								bPCM[i] = -32768
+							} else {
+								bPCM[i] = int16(v)
+							}
+						}
+					}
+				}
+				wav := encodeWAV16k(bPCM)
+				nPeers := peer.broadcastAudio(wav, cfg.effectiveFriendlyName())
+				if nPeers > 0 {
+					player.playChime([]float64{880, 660}, 45)
+					logf("Voice broadcast sent (%.2fs, %d bytes, peak=%d) -> %d peer(s)", float64(len(bPCM))/16000.0, len(wav), peak, nPeers)
+				} else {
+					player.playChime([]float64{330}, 120)
+					logf("Voice broadcast: no peers online (%.2fs recorded)", float64(len(bPCM))/16000.0)
+				}
+				if player.slim != nil {
+					player.slim.setDucked(false)
+				}
+				led.Set(ledIdle)
+				bridge.setState("待机")
 			}
 			inSeg = false
 			segFrames = segFrames[:0]
