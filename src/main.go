@@ -811,6 +811,7 @@ func runDaemon(cfg Config) {
 		cfg.Volume = v
 		saveConfig(defaultCfgPath, cfg)
 		bridge.setVolume(v)
+		led.ShowVolume(v)
 	}
 	bridge.onSetMute = func(m bool) {
 		if m {
@@ -1094,6 +1095,7 @@ func runDaemon(cfg Config) {
 			cfg.Volume = v
 			saveConfig(defaultCfgPath, cfg)
 			bridge.setVolume(v)
+			led.ShowVolume(v)
 		},
 	)
 

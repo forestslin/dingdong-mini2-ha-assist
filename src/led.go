@@ -26,8 +26,9 @@ const (
 )
 
 type ledController struct {
-	mu    sync.Mutex
-	state ledState
+	mu     sync.Mutex
+	state  ledState
+	volSeq uint64
 }
 
 func newLEDController() *ledController {
@@ -80,11 +81,52 @@ func setLED(frame []byte, idx int, r, g, b byte) {
 func (l *ledController) Set(st ledState) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.volSeq++ // cancel any pending volume-bar auto-restore
 	if l.state == st && st != ledWake && st != ledStop && st != ledError {
 		return
 	}
 	l.state = st
 	l.applyLocked(st)
+}
+
+// ShowVolume displays a proportional 12-LED ring gauge (1..12 LEDs) for 1.6s, then restores the previous LED state.
+func (l *ledController) ShowVolume(pct int) {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	lit := (pct*12 + 50) / 100
+	if pct > 0 && lit < 1 {
+		lit = 1
+	}
+	if lit > 12 {
+		lit = 12
+	}
+	l.mu.Lock()
+	l.volSeq++
+	mySeq := l.volSeq
+	ledSetEn(true)
+	frame := make([]byte, 36)
+	for i := 0; i < lit; i++ {
+		if i >= 9 {
+			setLED(frame, i, 255, 145, 20) // warm amber for high volume (80-100%)
+		} else {
+			setLED(frame, i, 90, 200, 255) // crisp sky-blue/white for normal volume
+		}
+	}
+	ledSendFrames(20, 0, 1, 0, frame)
+	l.mu.Unlock()
+
+	go func() {
+		time.Sleep(1600 * time.Millisecond)
+		l.mu.Lock()
+		if l.volSeq == mySeq {
+			l.applyLocked(l.state)
+		}
+		l.mu.Unlock()
+	}()
 }
 
 func (l *ledController) applyLocked(st ledState) {
