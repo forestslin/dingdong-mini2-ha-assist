@@ -46,6 +46,7 @@ type Config struct {
 	PeerArbitration *bool    `json:"peer_arbitration,omitempty"`
 	RoonEnabled     *bool    `json:"roon_enabled,omitempty"`
 	RoonServerIP    string   `json:"roon_server_ip,omitempty"`
+	RoonEntityID    string   `json:"roon_entity_id,omitempty"`
 }
 
 func (c Config) isRoonEnabled() bool {
@@ -133,7 +134,7 @@ func logf(format string, args ...interface{}) {
 
 func loadConfig(path string) Config {
 	cfg := Config{
-		HAURL:        "http://homeassistant.local:8123",
+		HAURL:        "http://192.168.1.233:8123",
 		WakeTemplate: "/data/opt/wake.tmpl",
 		WakeThresh:   16.5,
 		MicDBThresh:  -42.0,
@@ -723,6 +724,7 @@ func runDaemon(cfg Config) {
 	defer peer.close()
 	bridge.peer = peer
 	slim := newSlimClient(cfg.effectiveDeviceID(), cfg.effectiveFriendlyName(), cfg.RoonServerIP, player, cfg.isRoonEnabled())
+	slim.setHAConfig(cfg.HAURL, cfg.HAToken, cfg.Room, cfg.RoonEntityID)
 	slim.onVolume = func(pct int) {
 		player.setVolume(pct)
 		v := int(atomic.LoadInt32(&player.volPct))
@@ -730,6 +732,15 @@ func runDaemon(cfg Config) {
 		saveConfig(defaultCfgPath, cfg)
 		bridge.setVolume(v)
 		led.ShowVolume(v)
+	}
+	applyLocalVolume := func(pct int) {
+		player.setVolume(pct)
+		v := int(atomic.LoadInt32(&player.volPct))
+		cfg.Volume = v
+		saveConfig(defaultCfgPath, cfg)
+		bridge.setVolume(v)
+		led.ShowVolume(v)
+		slim.pushVolumeToRoon(v)
 	}
 	player.slim = slim
 	slim.start()
@@ -817,12 +828,7 @@ func runDaemon(cfg Config) {
 		return speakDirect(ctx, text)
 	}
 	bridge.onSetVolume = func(level int) {
-		player.setVolume(level)
-		v := int(atomic.LoadInt32(&player.volPct))
-		cfg.Volume = v
-		saveConfig(defaultCfgPath, cfg)
-		bridge.setVolume(v)
-		led.ShowVolume(v)
+		applyLocalVolume(level)
 	}
 	bridge.onSetMute = func(m bool) {
 		if m {
@@ -1100,13 +1106,7 @@ func runDaemon(cfg Config) {
 		func() { stopTurn() },
 		func(delta int) {
 			cur := int(atomic.LoadInt32(&player.volPct))
-			nxt := cur + delta*10
-			player.setVolume(nxt)
-			v := int(atomic.LoadInt32(&player.volPct))
-			cfg.Volume = v
-			saveConfig(defaultCfgPath, cfg)
-			bridge.setVolume(v)
-			led.ShowVolume(v)
+			applyLocalVolume(cur + delta*10)
 		},
 	)
 

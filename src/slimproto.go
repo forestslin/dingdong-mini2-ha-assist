@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,20 +34,32 @@ type slimClient struct {
 	enabled   bool
 	stopCh    chan struct{}
 
-	mu         sync.Mutex
-	ctrlConn   net.Conn
-	streamConn net.Conn
-	streamDone chan struct{}
-	connected  bool
-	playing    bool
-	paused     bool
-	ducked     int32
-	gain       float64 // 0..1.5 from audg
-	onVolume   func(pct int)
-	lastAudgPct int
-	bytesRecv  uint64
-	elapsedMs  uint32
-	curServer  string
+	mu             sync.Mutex
+	ctrlConn       net.Conn
+	streamConn     net.Conn
+	streamDone     chan struct{}
+	connected      bool
+	playing        bool
+	paused         bool
+	ducked         int32
+	gain           float64 // 0..1.5 from audg
+	onVolume       func(pct int)
+	lastAudgPct    int
+	room           string
+	haURL          string
+	haToken        string
+	roonEntityID   string // optional explicit HA media_player entity_id (auto-matched if empty)
+	resolvedEntity string
+	entityLookupAt time.Time
+	pushTimer      *time.Timer
+	pendingPushPct int
+	pushSeq        uint64
+	lastPushPct    int
+	lastPushAt     time.Time
+	httpClient     *http.Client
+	bytesRecv      uint64
+	elapsedMs      uint32
+	curServer      string
 }
 
 func newSlimClient(deviceID, name, serverIP string, player *speakerPlayer, enabled bool) *slimClient {
@@ -103,6 +118,182 @@ func (s *slimClient) start() {
 	go s.runLoop()
 }
 
+func (s *slimClient) setHAConfig(haURL, haToken, room, entityID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haURL = strings.TrimRight(strings.TrimSpace(haURL), "/")
+	s.haToken = strings.TrimSpace(haToken)
+	s.room = strings.TrimSpace(room)
+	s.roonEntityID = strings.TrimSpace(entityID)
+	s.resolvedEntity = ""
+	s.entityLookupAt = time.Time{}
+	if s.httpClient == nil {
+		s.httpClient = &http.Client{Timeout: 4 * time.Second}
+	}
+}
+
+func normMatchName(str string) string {
+	str = strings.ToLower(strings.TrimSpace(str))
+	r := strings.NewReplacer(" ", "", "\t", "", "_", "", "-", "", "(", "", ")", "", "（", "", "）", "")
+	return r.Replace(str)
+}
+
+func intAbs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func (s *slimClient) resolveHAEntityID() string {
+	s.mu.Lock()
+	if s.roonEntityID != "" {
+		eid := s.roonEntityID
+		s.mu.Unlock()
+		return eid
+	}
+	if s.resolvedEntity != "" {
+		eid := s.resolvedEntity
+		s.mu.Unlock()
+		return eid
+	}
+	if !s.entityLookupAt.IsZero() && time.Since(s.entityLookupAt) < 60*time.Second {
+		s.mu.Unlock()
+		return ""
+	}
+	s.entityLookupAt = time.Now()
+	haURL, haToken, sName, sRoom, client := s.haURL, s.haToken, s.name, s.room, s.httpClient
+	s.mu.Unlock()
+
+	if haURL == "" || haToken == "" || client == nil {
+		return ""
+	}
+	req, err := http.NewRequest("GET", haURL+"/api/states", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+haToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		logf("Roon HA entity lookup err: %v", err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	var states []struct {
+		EntityID   string `json:"entity_id"`
+		Attributes struct {
+			FriendlyName string `json:"friendly_name"`
+		} `json:"attributes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&states); err != nil {
+		return ""
+	}
+	wantName := normMatchName(sName)
+	wantRoom := normMatchName(sRoom)
+	var exactMatches []string
+	var roomMatches []string
+	for _, st := range states {
+		if !strings.HasPrefix(st.EntityID, "media_player.") {
+			continue
+		}
+		fn := normMatchName(st.Attributes.FriendlyName)
+		if wantName != "" && fn == wantName {
+			exactMatches = append(exactMatches, st.EntityID)
+		}
+		if wantRoom != "" && strings.Contains(fn, "dingdong") && strings.Contains(fn, wantRoom) {
+			roomMatches = append(roomMatches, st.EntityID)
+		}
+	}
+	found := ""
+	if len(exactMatches) == 1 {
+		found = exactMatches[0]
+	} else if len(roomMatches) == 1 {
+		found = roomMatches[0]
+	}
+	if found != "" {
+		s.mu.Lock()
+		s.resolvedEntity = found
+		s.mu.Unlock()
+		logf("Roon HA entity auto-matched: %s (name=%q room=%q)", found, sName, sRoom)
+	}
+	return found
+}
+
+// pushVolumeToRoon debounces local mini2 volume changes and syncs them back to Roon via HA media_player.volume_set.
+func (s *slimClient) pushVolumeToRoon(pct int) {
+	if !s.enabled {
+		return
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	s.mu.Lock()
+	if s.haURL == "" || s.haToken == "" || !s.connected {
+		s.mu.Unlock()
+		return
+	}
+	s.pendingPushPct = pct
+	s.pushSeq++
+	s.lastPushPct = pct
+	s.lastPushAt = time.Now()
+	if s.pushTimer != nil {
+		s.pushTimer.Stop()
+	}
+	s.pushTimer = time.AfterFunc(120*time.Millisecond, s.flushVolumePush)
+	s.mu.Unlock()
+}
+
+func (s *slimClient) flushVolumePush() {
+	s.mu.Lock()
+	s.pushTimer = nil
+	pct := s.pendingPushPct
+	seq := s.pushSeq
+	haURL, haToken, client := s.haURL, s.haToken, s.httpClient
+	s.mu.Unlock()
+	if haURL == "" || haToken == "" || client == nil {
+		return
+	}
+	eid := s.resolveHAEntityID()
+	if eid == "" {
+		return
+	}
+	body, _ := json.Marshal(map[string]interface{}{
+		"entity_id":    eid,
+		"volume_level": float64(pct) / 100.0,
+	})
+	req, err := http.NewRequest("POST", haURL+"/api/services/media_player/volume_set", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+haToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		logf("Roon volume push err (%s=%d%%): %v", eid, pct, err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.mu.Lock()
+		if s.pushSeq == seq {
+			s.lastAudgPct = pct
+			s.lastPushPct = pct
+			s.lastPushAt = time.Now()
+		}
+		s.mu.Unlock()
+		logf("Roon volume synced -> %s = %d%%", eid, pct)
+	} else {
+		logf("Roon volume push HTTP %d (%s=%d%%)", resp.StatusCode, eid, pct)
+	}
+}
+
 func (s *slimClient) close() {
 	select {
 	case <-s.stopCh:
@@ -111,6 +302,10 @@ func (s *slimClient) close() {
 	}
 	s.stopStream()
 	s.mu.Lock()
+	if s.pushTimer != nil {
+		s.pushTimer.Stop()
+		s.pushTimer = nil
+	}
 	if s.ctrlConn != nil {
 		_ = s.ctrlConn.Close()
 		s.ctrlConn = nil
@@ -714,18 +909,23 @@ func (s *slimClient) runLoop() {
 					if g > 1.0 {
 						g = 1.0
 					}
+					// Roon Squeezebox encodes its 0..100 slider as 0.5 dB/step (-50 dB..0 dB) in newL (nl/65536),
+					// while oldL is a legacy 0..128 Squeezebox curve (e.g. UI 90% -> old=110, UI 38% -> old=30).
 					var pct int
-					if oldL > 0 && oldL <= 100 {
-						pct = int(oldL)
-					} else {
-						pct = int(math.Round(g * 100))
-					}
-					if pct > 100 {
-						pct = 100
+					if g > 0 {
+						pct = int(math.Round(100.0 + 40.0*math.Log10(g)))
+						if pct < 0 {
+							pct = 0
+						}
+						if pct > 100 {
+							pct = 100
+						}
 					}
 					s.mu.Lock()
 					prevPct := s.lastAudgPct
 					s.lastAudgPct = pct
+					echoSuppressed := !s.lastPushAt.IsZero() && time.Since(s.lastPushAt) < 2*time.Second && intAbs(pct-s.lastPushPct) <= 2
+					pushedPct := s.lastPushPct
 					if nl == 0 {
 						s.gain = 0 // allow Roon mute/0 without silencing voice assistant
 					} else {
@@ -733,13 +933,17 @@ func (s *slimClient) runLoop() {
 					}
 					cb := s.onVolume
 					s.mu.Unlock()
-					// Ignore the very first audg on reconnect (prevPct==0) so we never blast saved 100% unexpectedly;
-					// every subsequent Roon slider change syncs mini2 hardware volume + 12-LED ring + HA sensor 1:1!
-					if cb != nil && prevPct > 0 && pct >= 5 && pct != prevPct {
+					// Ignore echoed audg right after pushing local volume to Roon, and ignore the very first audg on reconnect (prevPct==0)
+					// so we never blast saved 100% unexpectedly; every subsequent Roon slider change syncs mini2 1:1!
+					if echoSuppressed {
+						if prevPct != pct {
+							logf("Roon audg: old=%d new=%.4f ui=%d (echo suppressed, pushed=%d%%)", oldL, g, pct, pushedPct)
+						}
+					} else if cb != nil && prevPct > 0 && pct >= 5 && pct != prevPct {
 						logf("Roon audg: old=%d new=%.4f -> sync mini2 volume=%d%%", oldL, g, pct)
 						cb(pct)
 					} else if prevPct != pct {
-						logf("Roon audg: old=%d new=%.4f (init/muted/unchanged, prev=%d)", oldL, g, prevPct)
+						logf("Roon audg: old=%d new=%.4f ui=%d (init/muted/unchanged, prev=%d)", oldL, g, pct, prevPct)
 					}
 				}
 			case "setd":
@@ -750,7 +954,11 @@ func (s *slimClient) runLoop() {
 						nm := strings.TrimRight(string(data[1:]), "\x00")
 						if nm != "" {
 							s.mu.Lock()
-							s.name = nm
+							if s.name != nm {
+								s.name = nm
+								s.resolvedEntity = ""
+								s.entityLookupAt = time.Time{}
+							}
 							s.mu.Unlock()
 							logf("Roon(Slimproto) renamed to %q", nm)
 						}
