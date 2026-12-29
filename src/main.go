@@ -769,6 +769,9 @@ func runDaemon(cfg Config) {
 
 	stopTurn := func() {
 		stopAlarmRing()
+		if player.slim != nil {
+			player.slim.pauseFromButton()
+		}
 		turnMu.Lock()
 		if turnCancel != nil {
 			turnCancel()

@@ -226,6 +226,28 @@ func (s *slimClient) stopStream() {
 	}
 }
 
+// pauseFromButton pauses active Roon playback via Slimproto IR pause code and closes the local audio stream.
+func (s *slimClient) pauseFromButton() bool {
+	s.mu.Lock()
+	wasPlaying := s.playing && !s.paused
+	s.mu.Unlock()
+	if !wasPlaying {
+		return false
+	}
+	// Slimproto IR frame: [jiffies(4 BE), format(1=0x01), no_bits(1=0x20), ir_code(4 BE)]
+	// 0x768920df = Logitech Squeezebox Pause IR code (recognized natively by Roon Server)
+	p := make([]byte, 10)
+	binary.BigEndian.PutUint32(p[0:4], uint32(time.Since(s.startAt).Milliseconds()))
+	p[4] = 0x01
+	p[5] = 0x20
+	binary.BigEndian.PutUint32(p[6:10], 0x768920df)
+	_ = s.sendFrame("IR  ", p)
+	s.stopStream()
+	s.sendSTAT("STMp", 0)
+	logf("Roon(Slimproto) paused by stop button/cmd")
+	return true
+}
+
 func slimSampleRate(code byte) uint32 {
 	switch code {
 	case '0':
