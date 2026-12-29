@@ -723,6 +723,14 @@ func runDaemon(cfg Config) {
 	defer peer.close()
 	bridge.peer = peer
 	slim := newSlimClient(cfg.effectiveDeviceID(), cfg.effectiveFriendlyName(), cfg.RoonServerIP, player, cfg.isRoonEnabled())
+	slim.onVolume = func(pct int) {
+		player.setVolume(pct)
+		v := int(atomic.LoadInt32(&player.volPct))
+		cfg.Volume = v
+		saveConfig(defaultCfgPath, cfg)
+		bridge.setVolume(v)
+		led.ShowVolume(v)
+	}
 	player.slim = slim
 	slim.start()
 	defer slim.close()

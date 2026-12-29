@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type slimClient struct {
 	paused     bool
 	ducked     int32
 	gain       float64 // 0..1.5 from audg
+	onVolume   func(pct int)
+	lastAudgPct int
 	bytesRecv  uint64
 	elapsedMs  uint32
 	curServer  string
@@ -415,6 +418,9 @@ func (s *slimClient) playHTTPStream(addr, reqHeader string, format, sampleSizeCo
 		}
 		s.mu.Lock()
 		g := s.gain
+		if s.onVolume != nil && g > 0 {
+			g = 1.0 // unified 1:1 volume with player.volPct (no double attenuation!)
+		}
 		s.mu.Unlock()
 		volGain := float64(atomic.LoadInt32(&s.player.volPct)) / 100.0 * g
 		for i := range out {
@@ -699,17 +705,42 @@ func (s *slimClient) runLoop() {
 				s.handleStrm(srv, data)
 			case "audg":
 				if len(data) >= 18 {
+					oldL := binary.BigEndian.Uint32(data[0:4])
 					nl := binary.BigEndian.Uint32(data[10:14])
 					g := float64(nl) / 65536.0
 					if g < 0 {
 						g = 0
 					}
-					if g > 1.5 {
-						g = 1.5
+					if g > 1.0 {
+						g = 1.0
+					}
+					var pct int
+					if oldL > 0 && oldL <= 100 {
+						pct = int(oldL)
+					} else {
+						pct = int(math.Round(g * 100))
+					}
+					if pct > 100 {
+						pct = 100
 					}
 					s.mu.Lock()
-					s.gain = g
+					prevPct := s.lastAudgPct
+					s.lastAudgPct = pct
+					if nl == 0 {
+						s.gain = 0 // allow Roon mute/0 without silencing voice assistant
+					} else {
+						s.gain = 1.0
+					}
+					cb := s.onVolume
 					s.mu.Unlock()
+					// Ignore the very first audg on reconnect (prevPct==0) so we never blast saved 100% unexpectedly;
+					// every subsequent Roon slider change syncs mini2 hardware volume + 12-LED ring + HA sensor 1:1!
+					if cb != nil && prevPct > 0 && pct >= 5 && pct != prevPct {
+						logf("Roon audg: old=%d new=%.4f -> sync mini2 volume=%d%%", oldL, g, pct)
+						cb(pct)
+					} else if prevPct != pct {
+						logf("Roon audg: old=%d new=%.4f (init/muted/unchanged, prev=%d)", oldL, g, prevPct)
+					}
 				}
 			case "setd":
 				if len(data) >= 1 && data[0] == 0 {
