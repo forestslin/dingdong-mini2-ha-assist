@@ -80,8 +80,9 @@ const webAdminHTML = `<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>叮咚 mini2 · 智能管家后台</h1>
+      <h1 id="pageTitle">叮咚 mini2 · 智能管家后台</h1>
       <div class="hint" id="sub">加载中…</div>
+      <div class="tmpl-list" id="peerLinks" style="margin-top:6px"></div>
     </div>
     <span class="badge" id="stateBadge">连接中…</span>
   </header>
@@ -110,7 +111,8 @@ const webAdminHTML = `<!doctype html>
     </div>
     <div class="row">
       <input type="text" id="speakTxt" placeholder="输入文字让音箱立即播报…" onkeydown="if(event.key==='Enter')doSpeak()">
-      <button onclick="doSpeak()">立即播报</button>
+      <button onclick="doSpeak()">本机播报</button>
+      <button class="sec" onclick="doBroadcast()">全屋广播</button>
     </div>
   </div>
 
@@ -242,7 +244,28 @@ async function loadStatus() {
   const res = await api('/status');
   if (!res.ok) return;
   const s = res.data;
-  $('sub').textContent = (s.device_model || 'DingDong mini2') + ' · ' + (s.tts_model || '') + ' · ' + (s.tts_voice || '');
+  const title = s.friendly_name ? ('叮咚 mini2 · ' + s.friendly_name + (s.room ? '（' + s.room + '）' : '')) : '叮咚 mini2 · 智能管家后台';
+  $('pageTitle').textContent = title;
+  document.title = title;
+  const roonTxt = (s.roon && s.roon.connected) ? (' · Roon已连(' + (s.roon.playing ? '播放中' : (s.roon.paused ? '已暂停' : '就绪')) + ')') : (s.roon && s.roon.enabled ? ' · Roon搜索中' : '');
+  $('sub').textContent = (s.device_model || 'DingDong mini2') + ' · ' + (s.tts_model || '') + ' · ' + (s.tts_voice || '') + roonTxt;
+  const pbox = $('peerLinks');
+  const peers = s.peers || [];
+  if (peers.length) {
+    pbox.innerHTML = '';
+    peers.forEach(p => {
+      const a = document.createElement('a');
+      a.href = p.url;
+      a.target = '_blank';
+      a.className = 'tmpl';
+      a.style.textDecoration = 'none';
+      a.style.color = '#1e40af';
+      a.textContent = '联动：' + (p.name || p.id) + (p.room ? ' (' + p.room + ')' : '') + ' ↗';
+      pbox.appendChild(a);
+    });
+  } else {
+    pbox.innerHTML = '';
+  }
   const b = $('stateBadge');
   b.textContent = s.state || '未知';
   b.className = 'badge ' + (s.muted ? 'mute' : (s.state === '待机' ? 'ok' : ''));
@@ -525,6 +548,14 @@ async function doSpeak() {
   const t = $('speakTxt').value.trim();
   if (!t) return;
   await api('/speak?text=' + encodeURIComponent(t));
+  $('speakTxt').value = '';
+  setTimeout(loadStatus, 400);
+}
+
+async function doBroadcast() {
+  const t = $('speakTxt').value.trim();
+  if (!t) return;
+  await api('/broadcast?text=' + encodeURIComponent(t));
   $('speakTxt').value = '';
   setTimeout(loadStatus, 400);
 }

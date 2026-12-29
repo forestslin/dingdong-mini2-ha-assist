@@ -39,8 +39,13 @@ type speakerSnapshot struct {
 	LastTurnMs      int64   `json:"last_turn_ms"`
 	MemFreeMB       int     `json:"mem_free_mb"`
 	UptimeMin       int     `json:"uptime_min"`
-	ControlURL      string  `json:"control_url"`
-	DeviceModel     string  `json:"device_model"`
+	ControlURL      string      `json:"control_url"`
+	DeviceModel     string      `json:"device_model"`
+	DeviceID        string      `json:"device_id"`
+	Room            string      `json:"room"`
+	FriendlyName    string      `json:"friendly_name"`
+	Peers           []PeerInfo  `json:"peers"`
+	Roon            map[string]interface{} `json:"roon,omitempty"`
 }
 
 type haDashboardBridge struct {
@@ -51,6 +56,9 @@ type haDashboardBridge struct {
 	pushCh   chan struct{}
 	startAt  time.Time
 	client   *http.Client
+
+	peer *peerCoord
+	slim *slimClient
 
 	onSpeak     func(text string) error
 	onSetVolume func(level int)
@@ -89,6 +97,9 @@ func newHADashboardBridge(cfg *Config, wakeTmplCount int) *haDashboardBridge {
 			WakeThresh:    cfg.WakeThresh,
 			WakeTemplates: wakeTmplCount,
 			DeviceModel:   "DingDong mini2 (LS-TOP2)",
+			DeviceID:      cfg.effectiveDeviceID(),
+			Room:          cfg.Room,
+			FriendlyName:  cfg.effectiveFriendlyName(),
 		},
 	}
 	b.refreshSystemStats()
@@ -307,11 +318,20 @@ func (b *haDashboardBridge) postState(entityID, state string, attrs map[string]i
 
 func (b *haDashboardBridge) pushAll() {
 	b.refreshSystemStats()
+	if b.peer != nil {
+		b.mu.Lock()
+		b.snap.Peers = b.peer.listPeers()
+		b.mu.Unlock()
+	}
 	s := b.snapshot()
+	pfx := "sensor." + b.cfg.effectiveDeviceID()
+	fn := b.cfg.effectiveFriendlyName()
 
 	stateAttrs := map[string]interface{}{
-		"friendly_name":  "叮咚音箱状态",
+		"friendly_name":  fn + "状态",
 		"icon":           "mdi:speaker-wireless",
+		"device_id":      s.DeviceID,
+		"room":           s.Room,
 		"ip":             s.IP,
 		"ssid":           s.SSID,
 		"volume":         s.Volume,
@@ -338,14 +358,14 @@ func (b *haDashboardBridge) pushAll() {
 	} else if s.State == "播报中" {
 		stateAttrs["icon"] = "mdi:account-voice"
 	}
-	b.postState("sensor.dingdong_mini2_state", s.State, stateAttrs)
+	b.postState(pfx+"_state", s.State, stateAttrs)
 
 	heardState := truncRunes(s.LastHeard, 240)
 	if heardState == "" {
 		heardState = "暂无"
 	}
-	b.postState("sensor.dingdong_mini2_last_heard", heardState, map[string]interface{}{
-		"friendly_name": "叮咚音箱最后识别",
+	b.postState(pfx+"_last_heard", heardState, map[string]interface{}{
+		"friendly_name": fn + "最后识别",
 		"icon":          "mdi:microphone-message",
 		"full_text":     s.LastHeard,
 		"time":          s.LastWakeTime,
@@ -355,15 +375,15 @@ func (b *haDashboardBridge) pushAll() {
 	if replyState == "" {
 		replyState = "暂无"
 	}
-	b.postState("sensor.dingdong_mini2_last_reply", replyState, map[string]interface{}{
-		"friendly_name": "叮咚音箱最后回复",
+	b.postState(pfx+"_last_reply", replyState, map[string]interface{}{
+		"friendly_name": fn + "最后回复",
 		"icon":          "mdi:message-reply-text",
 		"full_text":     s.LastReply,
 		"turn_ms":       s.LastTurnMs,
 	})
 
-	b.postState("sensor.dingdong_mini2_volume", strconv.Itoa(s.Volume), map[string]interface{}{
-		"friendly_name":       "叮咚音箱音量",
+	b.postState(pfx+"_volume", strconv.Itoa(s.Volume), map[string]interface{}{
+		"friendly_name":       fn + "音量",
 		"unit_of_measurement": "%",
 		"icon":                "mdi:volume-high",
 	})
@@ -372,8 +392,8 @@ func (b *haDashboardBridge) pushAll() {
 	if spkState == "" {
 		spkState = "暂无"
 	}
-	b.postState("sensor.dingdong_mini2_speaker", spkState, map[string]interface{}{
-		"friendly_name":  "叮咚音箱说话人",
+	b.postState(pfx+"_speaker", spkState, map[string]interface{}{
+		"friendly_name":  fn + "说话人",
 		"icon":           "mdi:account-voice",
 		"confidence":     s.LastSpeakerConf,
 		"enrolled_count": s.SpeakerCount,
@@ -388,8 +408,8 @@ func (b *haDashboardBridge) pushAll() {
 	if alarmItems == nil {
 		alarmItems = []AlarmView{}
 	}
-	b.postState("sensor.dingdong_mini2_alarms", alarmState, map[string]interface{}{
-		"friendly_name": "叮咚音箱闹钟与倒计时",
+	b.postState(pfx+"_alarms", alarmState, map[string]interface{}{
+		"friendly_name": fn + "闹钟与倒计时",
 		"icon":          "mdi:alarm",
 		"active_count":  s.AlarmCount,
 		"ringing":       s.AlarmRinging,
@@ -466,7 +486,44 @@ func (b *haDashboardBridge) startHTTPServer() {
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		b.refreshSystemStats()
+		if b.peer != nil {
+			b.mu.Lock()
+			b.snap.Peers = b.peer.listPeers()
+			b.mu.Unlock()
+		}
+		if b.slim != nil {
+			b.mu.Lock()
+			b.snap.Roon = b.slim.status()
+			b.mu.Unlock()
+		}
 		writeJSON(w, 200, b.snapshot())
+	})
+	mux.HandleFunc("/peers", func(w http.ResponseWriter, r *http.Request) {
+		if b.peer == nil {
+			writeJSON(w, 200, map[string]interface{}{"peers": []interface{}{}})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"peers": b.peer.listPeers()})
+	})
+	mux.HandleFunc("/broadcast", func(w http.ResponseWriter, r *http.Request) {
+		txt := r.URL.Query().Get("text")
+		if txt == "" && r.Body != nil {
+			var body struct {
+				Text string `json:"text"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			txt = body.Text
+		}
+		if strings.TrimSpace(txt) == "" {
+			writeJSON(w, 400, map[string]string{"error": "missing text"})
+			return
+		}
+		_, _ = b.handleCommand("speak", txt, 0, false, false, false)
+		relayed := 0
+		if b.peer != nil {
+			relayed = b.peer.broadcastSpeak(txt)
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "relayed": relayed})
 	})
 	mux.HandleFunc("/speak", func(w http.ResponseWriter, r *http.Request) {
 		txt := r.URL.Query().Get("text")
@@ -811,15 +868,19 @@ func (b *haDashboardBridge) runWSEventLoop(stop <-chan struct{}) {
 			if err != nil || !strings.Contains(string(raw), `"auth_ok"`) {
 				return
 			}
-			id := atomic.AddInt64(&msgID, 1)
-			if err := ws.sendJSON(map[string]interface{}{
-				"id":         id,
-				"type":       "subscribe_events",
-				"event_type": "dingdong_mini2_cmd",
-			}); err != nil {
-				return
+			ownEvent := b.cfg.effectiveDeviceID() + "_cmd"
+			events := []string{ownEvent, "dingdong_all_cmd"}
+			for _, evName := range events {
+				id := atomic.AddInt64(&msgID, 1)
+				if err := ws.sendJSON(map[string]interface{}{
+					"id":         id,
+					"type":       "subscribe_events",
+					"event_type": evName,
+				}); err != nil {
+					return
+				}
 			}
-			logf("Subscribed to HA event: dingdong_mini2_cmd")
+			logf("Subscribed to HA events: %s, dingdong_all_cmd", ownEvent)
 			b.notifyPush()
 			for {
 				select {
@@ -857,7 +918,7 @@ func (b *haDashboardBridge) runWSEventLoop(stop <-chan struct{}) {
 						} `json:"data"`
 					} `json:"event"`
 				}
-				if json.Unmarshal(msg, &ev) != nil || ev.Type != "event" || ev.Event.EventType != "dingdong_mini2_cmd" {
+				if json.Unmarshal(msg, &ev) != nil || ev.Type != "event" || (ev.Event.EventType != ownEvent && ev.Event.EventType != "dingdong_all_cmd") {
 					continue
 				}
 				d := ev.Event.Data

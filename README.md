@@ -19,6 +19,14 @@
   - 识别（STT）：`qwen-audio-3.1-asr-flash`（实测 `0.4~0.6s`，远场中文几乎零错字），失败自动回退 HA 本地 `Whisper`；
   - 理解与全屋控制（LLM）：HA `Extended OpenAI Conversation`（推荐 `qwen3.8-flash`），兼顾全屋家电控制、实时天气预报与日常百科问答；
   - 合成（TTS）：`qwen-audio-3.1-tts-flash`（温柔女声 `longxiaoxia_v3.1`），**按句并发合成 + 首句抢跑播放**（TTFA 从 `4.8s` 降至 `~0.5s`），失败自动回退 HA 本地 `Piper`。
+- **多音箱协同 + 房间位置感知（`peer.go`）**：
+  - 局域网 UDP `:8091` 自动发现邻居音箱并在后台互挂跳转链接；
+  - 共享同一唤醒词时自动执行 **就近唤醒仲裁**（`~160ms` 比较响度，离你更近的那台应答，远离的自动静默防抢答）；
+  - 每台配置独立 `device_id`、`room`、`friendly_name`，对话自动携带 `[设备位置：XX]`，说“开灯/温度多少”默认控/查当前房间；
+  - 支持专属事件 `<device_id>_cmd` + 全屋广播事件 `dingdong_all_cmd`（后台一键 `全屋广播`）。
+- **内置 Roon（Squeezebox / Slimproto）无损音频终端（`slimproto.go`）**：
+  - 纯 Go 实现 Slimproto 协议（UDP `:3483` 自动发现 Roon Server + TCP `:3483` 控制），支持 **无损 FLAC（`mewkiz/flac`）/ PCM / MP3** 播放与 Roon App 音量联动；
+  - 语音唤醒/播报时自动暂停释放 `pcmC0D0p`，说完回复无缝续播！只需在 Roon 设置中开启 `Enable Squeezebox Support`。
 - **内置 Web 管理后台（`http://<SPEAKER_IP>:8090/`）**：
   - 手机/电脑打开浏览器即可查看实时状态、调音量/静音/测试播报/查看日志；
   - **支持网页直接追加/重录家人唤醒词模板**（热重载生效，无需 SSH 或重启）；
@@ -56,6 +64,8 @@ dingdong-mini2-ha-assist/
 │   ├── web_ui.go                # 内置响应式中文 Web 管理后台（闹钟/声纹/唤醒词/设置/日志）
 │   ├── alarms.go                # 本地闹钟、重复闹钟、倒计时与语音提醒引擎
 │   ├── alarms_test.go           # 闹钟引擎单元测试
+│   ├── peer.go                  # 局域网多音箱发现、就近唤醒仲裁与全屋广播
+│   ├── slimproto.go             # 纯 Go Roon (Squeezebox/Slimproto) 无损 FLAC/PCM/MP3 终端
 │   ├── voiceprint.go            # 纯 Go 本地声纹识别（MFCC+Δ+F0+对角GMM）
 │   ├── voiceprint_test.go       # 声纹识别单元测试
 │   ├── wake.go                  # MFCC 特征提取、CMN、DTW 模板匹配

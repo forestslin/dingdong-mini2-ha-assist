@@ -40,6 +40,44 @@ type Config struct {
 	SpeakerInject   *bool    `json:"speaker_inject,omitempty"`
 	SpeakerThresh   float64  `json:"speaker_thresh,omitempty"`
 	FollowUpEnabled *bool    `json:"follow_up_enabled,omitempty"`
+	DeviceID        string   `json:"device_id,omitempty"`
+	Room            string   `json:"room,omitempty"`
+	FriendlyName    string   `json:"friendly_name,omitempty"`
+	PeerArbitration *bool    `json:"peer_arbitration,omitempty"`
+	RoonEnabled     *bool    `json:"roon_enabled,omitempty"`
+	RoonServerIP    string   `json:"roon_server_ip,omitempty"`
+}
+
+func (c Config) isRoonEnabled() bool {
+	if c.RoonEnabled == nil {
+		return true
+	}
+	return *c.RoonEnabled
+}
+
+func (c Config) effectiveDeviceID() string {
+	id := strings.TrimSpace(c.DeviceID)
+	if id == "" {
+		return "dingdong_mini2"
+	}
+	return id
+}
+
+func (c Config) effectiveFriendlyName() string {
+	if fn := strings.TrimSpace(c.FriendlyName); fn != "" {
+		return fn
+	}
+	if rm := strings.TrimSpace(c.Room); rm != "" {
+		return rm + "叮咚"
+	}
+	return "叮咚音箱"
+}
+
+func (c Config) isPeerArbitrationEnabled() bool {
+	if c.PeerArbitration == nil {
+		return true
+	}
+	return *c.PeerArbitration
 }
 
 func (c Config) isFollowUpEnabled() bool {
@@ -168,6 +206,7 @@ type speakerPlayer struct {
 	volPct  int32
 	playing int32
 	refRing *refRingBuffer
+	slim    *slimClient
 }
 
 func (s *speakerPlayer) setVolume(pct int) {
@@ -244,10 +283,19 @@ func openPlaybackAuto(rate uint32) (*alsaPCM, uint32, error) {
 func (s *speakerPlayer) playStereo(ctx context.Context, rate uint32, pcm []int16) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.slim != nil {
+		s.slim.setDucked(true)
+		defer s.slim.setDucked(false)
+	}
 	atomic.StoreInt32(&s.playing, 1)
 	defer atomic.StoreInt32(&s.playing, 0)
 
 	dev, actualRate, err := openPlaybackAuto(rate)
+	if err != nil && s.slim != nil {
+		// Give Slimproto goroutine a brief moment to release ALSA PCM device
+		time.Sleep(80 * time.Millisecond)
+		dev, actualRate, err = openPlaybackAuto(rate)
+	}
 	if err != nil {
 		return err
 	}
@@ -670,6 +718,15 @@ func runDaemon(cfg Config) {
 	}
 	wakeReqCh := make(chan string, 1)
 	bridge = newHADashboardBridge(&cfg, len(tmpls))
+	peer := newPeerCoord(cfg.effectiveDeviceID(), cfg.Room, cfg.effectiveFriendlyName(), 8090, cfg.isPeerArbitrationEnabled())
+	peer.start()
+	defer peer.close()
+	bridge.peer = peer
+	slim := newSlimClient(cfg.effectiveDeviceID(), cfg.effectiveFriendlyName(), cfg.RoonServerIP, player, cfg.isRoonEnabled())
+	player.slim = slim
+	slim.start()
+	defer slim.close()
+	bridge.slim = slim
 	bridge.setSpeakerCount(speakerDB.Count())
 	syncAlarmsToBridge := func() {
 		ringMu.Lock()
@@ -1478,8 +1535,15 @@ func runDaemon(cfg Config) {
 				heardText = asrText
 				logf("STT(qwen +%dms): %q", time.Since(tASR).Milliseconds(), heardText)
 				textForLLM := heardText
+				prefixes := ""
+				if rm := strings.TrimSpace(cfg.Room); rm != "" {
+					prefixes += fmt.Sprintf("[设备位置：%s]", rm)
+				}
 				if spk, ok := waitSpeaker(); ok && cfg.isSpeakerInject() {
-					textForLLM = fmt.Sprintf("[当前说话人：%s] %s", spk.Name, heardText)
+					prefixes += fmt.Sprintf("[当前说话人：%s]", spk.Name)
+				}
+				if prefixes != "" {
+					textForLLM = prefixes + " " + heardText
 				}
 				replyText, outConvID, haErr = callHAConversation(ctx, cfg, textForLLM, convToSend)
 				if haErr == nil {
@@ -1936,7 +2000,21 @@ func runDaemon(cfg Config) {
 						score := bestDTWScore(cmnNormalize(segFrames[:end]), curTmpls)
 						if time.Since(lastWakeTime) > 1500*time.Millisecond {
 							if score <= cfg.WakeThresh {
-								logf("WAKE HIT! score=%.2f (thresh=%.2f, frames=%d)", score, cfg.WakeThresh, end)
+								// Compute utterance loudness (dBFS proxy from wakePCMRing) for closest-speaker arbitration
+								peakDB := -40.0
+								if len(wakePCMRing) > 0 {
+									peakDB = rmsDB(wakePCMRing)
+								}
+								win, arbDesc := peer.claimWake(peakDB, score)
+								if !win {
+									logf("WAKE YIELD -> %s (score=%.2f, db=%.1f)", arbDesc, score, peakDB)
+									lastWakeTime = time.Now()
+									inSeg = false
+									segFrames = segFrames[:0]
+									hopBuf = hopBuf[:0]
+									break
+								}
+								logf("WAKE HIT! score=%.2f (thresh=%.2f, frames=%d, db=%.1f, arb=%s)", score, cfg.WakeThresh, end, peakDB, arbDesc)
 								lastWakeTime = time.Now()
 								wakePCMMu.Lock()
 								lastWakePCM = make([]int16, len(wakePCMRing))
