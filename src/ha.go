@@ -391,13 +391,24 @@ func synthesizeQwenTTS(ctx context.Context, cfg Config, text string) ([]byte, st
 	if len(runes) > 580 {
 		text = string(runes[:580])
 	}
+	inputMap := map[string]interface{}{
+		"text":   text,
+		"voice":  voice,
+		"format": "mp3",
+	}
+	if cfg.QwenTTSRate > 0 {
+		rate := cfg.QwenTTSRate
+		if rate < 0.5 {
+			rate = 0.5
+		}
+		if rate > 2.0 {
+			rate = 2.0
+		}
+		inputMap["rate"] = rate
+	}
 	payload := map[string]interface{}{
 		"model": model,
-		"input": map[string]string{
-			"text":   text,
-			"voice":  voice,
-			"format": "mp3",
-		},
+		"input": inputMap,
 	}
 	body, _ := json.Marshal(payload)
 	endpoint := baseURL + "/api/v1/services/audio/tts/SpeechSynthesizer"

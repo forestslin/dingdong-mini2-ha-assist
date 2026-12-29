@@ -182,6 +182,9 @@ const webAdminHTML = `<!doctype html>
       <label class="fld">自定义 / 复刻 voice_id（可选）
         <input type="text" id="cfgVoiceCustom" placeholder="留空则使用左侧下拉音色">
       </label>
+      <label class="fld">语速 rate (0.5~2.0)
+        <input type="number" step="0.05" min="0.5" max="2.0" id="cfgTTSRate">
+      </label>
       <label class="fld">唤醒阈值 wake_thresh
         <input type="number" step="0.1" id="cfgWake">
       </label>
@@ -523,6 +526,7 @@ async function loadSettings() {
   }
   sel.value = v;
   $('cfgVoiceCustom').value = '';
+  $('cfgTTSRate').value = s.qwen_tts_rate ?? 1.0;
   $('cfgWake').value = s.wake_thresh ?? 24.8;
   $('cfgBarge').value = s.barge_thresh ?? 25.6;
   $('cfgMicDB').value = s.mic_db_thresh ?? -44.0;
@@ -538,6 +542,7 @@ async function saveSettings() {
   const chosenVoice = customVoice || $('cfgVoice').value;
   const body = {
     qwen_tts_voice: chosenVoice,
+    qwen_tts_rate: parseFloat($('cfgTTSRate').value),
     wake_thresh: parseFloat($('cfgWake').value),
     barge_thresh: parseFloat($('cfgBarge').value),
     mic_db_thresh: parseFloat($('cfgMicDB').value),
